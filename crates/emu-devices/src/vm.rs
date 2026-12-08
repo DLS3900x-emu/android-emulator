@@ -1,7 +1,9 @@
 //! Default machine assembly: wires CPU, bus, and all default devices together
 //! using the memory map in `emu_core::memmap`.
 
+use crate::fb::{FrameBuffer, Screen, SharedScreen};
 use crate::finisher::TestFinisher;
+use crate::input::{InputDevice, SharedInput};
 use crate::gic::GicV3;
 use crate::irq::IrqLines;
 use crate::timer::GenericTimer;
@@ -27,6 +29,10 @@ pub struct VmHandles {
     pub timer: SharedTimer,
     /// Interrupt lines.
     pub irqs: IrqLines,
+    /// Display framebuffer (shared with the UI layer).
+    pub screen: SharedScreen,
+    /// Touch/key input queue (driven by the UI layer).
+    pub input: SharedInput,
 }
 
 impl VmHandles {
@@ -55,8 +61,21 @@ impl VmHandles {
 }
 
 /// Build the default machine: CPU + RAM + PL011 + GICv3 + generic timer +
-/// test finisher. Returns the machine and the host-side handles.
+/// framebuffer + input queue + test finisher. Returns the machine and the
+/// host-side handles.
 pub fn default_machine(mem_bytes: u64) -> (Machine, VmHandles) {
+    let screen: SharedScreen = Arc::new(Mutex::new(Screen::new(640, 360)));
+    let input = crate::input::new_queue();
+    default_machine_with_io(mem_bytes, screen, input)
+}
+
+/// Like [`default_machine`] but with externally-owned display/input state
+/// (the UI server keeps the same handles).
+pub fn default_machine_with_io(
+    mem_bytes: u64,
+    screen: SharedScreen,
+    input: SharedInput,
+) -> (Machine, VmHandles) {
     let counter: SharedCounter = Arc::new(AtomicU64::new(0));
     let timer: SharedTimer = Arc::new(Mutex::new(TimerRegs::default()));
     let exit: SharedExit = Arc::new(AtomicU64::new(u64::MAX));
@@ -103,6 +122,16 @@ pub fn default_machine(mem_bytes: u64) -> (Machine, VmHandles) {
             memmap::VTIMER_IRQ,
         )),
     );
+    bus.add_device(
+        memmap::FB_BASE,
+        memmap::FB_SIZE,
+        Box::new(FrameBuffer::new(screen.clone())),
+    );
+    bus.add_device(
+        memmap::INPUT_BASE,
+        memmap::INPUT_SIZE,
+        Box::new(InputDevice::new(input.clone())),
+    );
 
     let machine = Machine::new(cpu, bus, counter.clone(), exit.clone());
     let handles = VmHandles {
@@ -112,6 +141,8 @@ pub fn default_machine(mem_bytes: u64) -> (Machine, VmHandles) {
         counter,
         timer,
         irqs,
+        screen,
+        input,
     };
     (machine, handles)
 }

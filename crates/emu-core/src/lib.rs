@@ -38,6 +38,12 @@ pub mod memmap {
     /// GICv2 CPU interface.
     pub const GICC_BASE: u64 = 0x0801_0000;
     pub const GICC_SIZE: u64 = 0x2_0000;
+    /// Display framebuffer (regs + XRGB8888 pixel window).
+    pub const FB_BASE: u64 = 0x0910_0000;
+    pub const FB_SIZE: u64 = 0x80_0000;
+    /// Touch/key input event queue.
+    pub const INPUT_BASE: u64 = 0x0902_0000;
+    pub const INPUT_SIZE: u64 = 0x1000;
     /// GICv3 redistributor (GICR): control + SGI/PPI frames (one CPU).
     pub const GICR_BASE: u64 = 0x0801_0000;
     pub const GICR_SIZE: u64 = 0x2_0000;
@@ -56,7 +62,7 @@ pub mod memmap {
 }
 
 /// MMIO device model trait.
-pub trait MmioDevice {
+pub trait MmioDevice: Send {
     /// Human-readable device name (for diagnostics).
     fn name(&self) -> &str;
     /// Device register read at `offset` from the device base.

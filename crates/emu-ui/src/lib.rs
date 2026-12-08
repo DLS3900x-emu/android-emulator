@@ -7,4 +7,4 @@ pub mod server;
 pub mod state;
 
 pub use server::UiServer;
-pub use state::{new_shared, SharedUi, UiShared};
+pub use state::{new_shared, new_shared_with_io, new_shared_with_screen, SharedUi, UiShared};

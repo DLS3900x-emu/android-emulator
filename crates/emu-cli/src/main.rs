@@ -95,38 +95,41 @@ fn parse_args() -> Result<Option<RunArgs>, String> {
             let mut port: u16 = 8080;
             let mut w: u32 = 640;
             let mut h: u32 = 360;
+            let mut bin: Option<String> = None;
+            let mut elf: Option<String> = None;
+            let mut base = memmap::RAM_BASE;
+            let mut mem = 256 * 1024 * 1024u64;
             let mut i = 1;
             while i < args.len() {
+                let take = |i: &mut usize| -> Result<String, String> {
+                    *i += 1;
+                    Ok(args.get(*i).ok_or("missing value")?.clone())
+                };
                 match args[i].as_str() {
                     "--port" => {
-                        i += 1;
-                        port = args
-                            .get(i)
-                            .ok_or("--port needs a value")?
-                            .parse()
-                            .map_err(|_| "bad --port")?;
+                        port = take(&mut i)?.parse().map_err(|_| "bad --port")?;
                     }
                     "--width" => {
-                        i += 1;
-                        w = args
-                            .get(i)
-                            .ok_or("--width needs a value")?
-                            .parse()
-                            .map_err(|_| "bad --width")?;
+                        w = take(&mut i)?.parse().map_err(|_| "bad --width")?;
                     }
                     "--height" => {
-                        i += 1;
-                        h = args
-                            .get(i)
-                            .ok_or("--height needs a value")?
-                            .parse()
-                            .map_err(|_| "bad --height")?;
+                        h = take(&mut i)?.parse().map_err(|_| "bad --height")?;
                     }
+                    "--bin" => bin = Some(take(&mut i)?),
+                    "--elf" => elf = Some(take(&mut i)?),
+                    "--base" => {
+                        base = u64::from_str_radix(
+                            take(&mut i)?.trim_start_matches("0x"),
+                            16,
+                        )
+                        .map_err(|_| "bad --base")?;
+                    }
+                    "--mem" => mem = parse_size(&take(&mut i)?).ok_or("bad --mem")?,
                     other => return Err(format!("unknown ui option '{other}'")),
                 }
                 i += 1;
             }
-            run_ui(port, w, h);
+            run_ui(port, w, h, bin, elf, base, mem);
         }
         "run" => {
             let mut r = RunArgs {
@@ -302,9 +305,55 @@ fn run(args: RunArgs) -> Result<ExitCode, String> {
 }
 
 /// Launch the BlueStacks-style web UI (game-controls editor + shell).
-/// Blocks forever serving the UI.
-fn run_ui(port: u16, w: u32, h: u32) -> ! {
-    let shared = emu_ui::new_shared(w, h);
+/// Optionally boots a payload whose framebuffer and input queue are shared
+/// with the UI. Blocks forever serving the UI.
+fn run_ui(
+    port: u16,
+    w: u32,
+    h: u32,
+    bin: Option<String>,
+    elf: Option<String>,
+    base: u64,
+    mem: u64,
+) -> ! {
+    use emu_devices::input::new_queue;
+    use std::sync::{Arc, Mutex};
+
+    let screen: emu_devices::SharedScreen = Arc::new(Mutex::new(emu_devices::Screen::new(w, h)));
+    let has_payload = bin.is_some() || elf.is_some();
+    let input = new_queue();
+    let shared = emu_ui::new_shared_with_screen(
+        screen.clone(),
+        if has_payload { Some(input.clone()) } else { None },
+    );
+
+    if has_payload {
+        let (mut machine, _h) =
+            emu_devices::default_machine_with_io(mem, screen.clone(), input.clone());
+        let image = if let Some(path) = elf {
+            emu_loader::load_elf64_aarch64(&mut machine.bus, &std::fs::read(&path)
+                .unwrap_or_else(|e| panic!("cannot read {path}: {e}")))
+            .unwrap_or_else(|e| panic!("elf load failed: {e}"))
+        } else {
+            let path = bin.unwrap();
+            let data = std::fs::read(&path)
+                .unwrap_or_else(|e| panic!("cannot read {path}: {e}"));
+            emu_loader::load_flat(&mut machine.bus, &data, base)
+                .unwrap_or_else(|e| panic!("bin load failed: {e}"))
+        };
+        machine.cpu.pc = image.entry;
+        machine.cpu.sp = memmap::RAM_BASE + mem.saturating_sub(0x1000);
+        eprintln!("[emu] UI guest loaded: entry={:#x}", image.entry);
+        std::thread::spawn(move || loop {
+            let r = machine.run(20_000);
+            if !matches!(r.reason, emu_core::ExitReason::BudgetExhausted) {
+                eprintln!("[emu] UI guest stopped: {:?}", r.reason);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        });
+    }
+
     let server = emu_ui::UiServer::bind(port, shared).expect("cannot bind UI port");
     eprintln!("[emu] UI listening on http://0.0.0.0:{}/", server.port);
     eprintln!("[emu] game-controls editor: toggle widgets on the screen, bind keys in the right panel");

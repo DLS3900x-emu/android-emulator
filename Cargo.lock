@@ -48,5 +48,6 @@ dependencies = [
 name = "emu-ui"
 version = "0.1.0"
 dependencies = [
+ "emu-devices",
  "emu-input",
 ]

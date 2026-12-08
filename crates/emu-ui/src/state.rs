@@ -3,90 +3,9 @@
 use emu_input::{HostEvent, KeymapEngine, Scheme, TouchEvent};
 use std::sync::{Arc, Mutex};
 
-/// The guest display surface (XRGB8888) shared between the UI server and
-/// the (optional) machine's display device.
-pub struct Screen {
-    pub w: u32,
-    pub h: u32,
-    /// 4 bytes per pixel, row-major, XRGB (little-endian: B,G,R,X).
-    pub pixels: Vec<u8>,
-    /// Bumped on every redraw so clients can skip unchanged frames.
-    pub version: u64,
-    /// 0 = landscape, 1 = portrait (90 degrees).
-    pub rotation: u8,
-}
-
-impl Screen {
-    pub fn new(w: u32, h: u32) -> Self {
-        let mut s = Screen {
-            w,
-            h,
-            pixels: vec![0; (w * h * 4) as usize],
-            version: 1,
-            rotation: 0,
-        };
-        s.paint_wallpaper();
-        s
-    }
-
-    /// Idle wallpaper: BlueStacks-ish gradient with device chrome blocks.
-    pub fn paint_wallpaper(&mut self) {
-        let (w, h) = (self.w, self.h);
-        for y in 0..h {
-            for x in 0..w {
-                let fx = x as f32 / w as f32;
-                let fy = y as f32 / h as f32;
-                // deep navy -> indigo diagonal gradient
-                let r = 12.0 + 30.0 * fy + 10.0 * fx;
-                let g = 18.0 + 40.0 * (1.0 - fx) * (1.0 - fy) + 20.0 * fy;
-                let b = 38.0 + 90.0 * fy + 60.0 * fx * (1.0 - fy);
-                let i = ((y * w + x) * 4) as usize;
-                self.pixels[i] = b.min(255.0) as u8;
-                self.pixels[i + 1] = g.min(255.0) as u8;
-                self.pixels[i + 2] = r.min(255.0) as u8;
-                self.pixels[i + 3] = 0xff;
-            }
-        }
-        // decorative "widget card" rectangle
-        let (cx, cy, cw, ch) = (w / 2 - 90, h / 2 - 60, 180u32, 120);
-        for y in cy..cy + ch {
-            for x in cx..cx + cw {
-                let edge = x == cx || x == cx + cw - 1 || y == cy || y == cy + ch - 1;
-                let i = ((y * w + x) * 4) as usize;
-                if edge {
-                    self.pixels[i + 1] = 120;
-                    self.pixels[i + 2] = 140;
-                    self.pixels[i] = 180;
-                } else {
-                    self.pixels[i] = 70;
-                    self.pixels[i + 1] = 80;
-                    self.pixels[i + 2] = 110;
-                }
-            }
-        }
-        self.version += 1;
-    }
-
-    /// Swap width/height (rotation button).
-    pub fn rotate(&mut self) {
-        let (w, h) = (self.w, self.h);
-        let mut out = vec![0u8; (w * h * 4) as usize];
-        for y in 0..h {
-            for x in 0..w {
-                let src = ((y * w + x) * 4) as usize;
-                let nx = y;
-                let ny = w - 1 - x;
-                let dst = ((ny * h + nx) * 4) as usize;
-                out[dst..dst + 4].copy_from_slice(&self.pixels[src..src + 4]);
-            }
-        }
-        self.w = h;
-        self.h = w;
-        self.pixels = out;
-        self.rotation ^= 1;
-        self.version += 1;
-    }
-}
+// The display surface is the same type the framebuffer device writes:
+// pixels land here and the server serves them to the web shell.
+pub use emu_devices::{Screen, SharedScreen};
 
 /// One applied touch event with a timestamp (for the on-screen indicators).
 #[derive(Debug, Clone)]
@@ -99,7 +18,10 @@ pub struct TouchFlash {
 
 /// Everything the HTTP layer shares.
 pub struct UiShared {
-    pub screen: Mutex<Screen>,
+    pub screen: SharedScreen,
+    /// When a machine is attached, packed touch events land in its input
+    /// queue device for guest consumption.
+    pub input_sink: Option<emu_devices::SharedInput>,
     pub engine: Mutex<KeymapEngine>,
     /// Touch events produced since the last client poll (indicator overlay
     /// and, when a machine is attached, guest injection).
@@ -113,8 +35,26 @@ pub struct UiShared {
 pub type SharedUi = Arc<UiShared>;
 
 pub fn new_shared(w: u32, h: u32) -> SharedUi {
+    new_shared_with_io(w, h, None)
+}
+
+/// Build the shared UI state; optionally attach a guest input queue so
+/// touches are injected into the machine.
+pub fn new_shared_with_io(
+    w: u32,
+    h: u32,
+    input_sink: Option<emu_devices::SharedInput>,
+) -> SharedUi {
+    let screen: SharedScreen = Arc::new(Mutex::new(Screen::new(w, h)));
+    new_shared_with_screen(screen, input_sink)
+}
+
+/// Build the shared UI state around an existing screen buffer (the one the
+/// machine's framebuffer device writes).
+pub fn new_shared_with_screen(screen: SharedScreen, input_sink: Option<emu_devices::SharedInput>) -> SharedUi {
     Arc::new(UiShared {
-        screen: Mutex::new(Screen::new(w, h)),
+        screen,
+        input_sink,
         engine: Mutex::new(KeymapEngine::new(emu_input::presets::fps_shooter())),
         touches: Mutex::new(Vec::new()),
         log: Mutex::new(Vec::new()),
@@ -147,6 +87,21 @@ impl UiShared {
             if t.len() > 256 {
                 let drain = t.len() - 256;
                 t.drain(0..drain);
+            }
+            if let Some(sink) = &self.input_sink {
+                use emu_devices::input::{pack_touch, KIND_DOWN, KIND_MOVE, KIND_UP};
+                let mut q = sink.lock().unwrap();
+                for e in &out {
+                    let packed = match e {
+                        TouchEvent::Down { id, x, y } => pack_touch(KIND_DOWN, *id, *x, *y),
+                        TouchEvent::Move { id, x, y } => pack_touch(KIND_MOVE, *id, *x, *y),
+                        TouchEvent::Up { id } => pack_touch(KIND_UP, *id, 0.0, 0.0),
+                    };
+                    q.push_back(packed);
+                }
+                while q.len() > 1024 {
+                    q.pop_front();
+                }
             }
         }
         out

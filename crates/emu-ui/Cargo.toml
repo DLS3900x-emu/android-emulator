@@ -6,3 +6,4 @@ license.workspace = true
 
 [dependencies]
 emu-input = { path = "../emu-input" }
+emu-devices = { path = "../emu-devices" }
