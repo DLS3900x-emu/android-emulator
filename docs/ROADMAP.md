@@ -40,6 +40,8 @@ mini-assembler, end-to-end firmware tests (41 green).
 * ✅ GICv3: ICC_* CPU-interface system registers (verified encodings),
   GICR redistributor + GICD v3 MMIO, IRQ exception delivery to VBAR + 0x280,
   SGI generation via ICC_SGI1R_EL1
+* ✅ Full SIMD/NEON (QEMU-derived coverage: permute, across-lanes, by-index,
+  long/wide/narrow/PMULL, FP16, pairwise…), `Machine: Send` + device threads
 * ⬜ Boot upstream `Image` + DTB to a serial prompt; kernel selftests smoke run
 
 ### M4 · virtio devices
@@ -67,14 +69,34 @@ mini-assembler, end-to-end firmware tests (41 green).
 
 ## Phase 3 — UI/UX + keymapping (BlueStacks-style)
 
-### M8 · `emu-player` + `emu-input`
-* App player window: game view, sidebar (back/home/recent, volume, shake,
-  screenshot, record, location, apk install…), settings screens
-* Keymapping engine + editor: tap spots, pan/aim mouse-look, MOBA skill
-  pads, d-pad, shoot mode (smart aim), multi-tap, key profiles per app
-* On-screen control overlay with drag-and-drop editing, opacity/scale,
-  import/export of keymaps
-* FPS/instance HUD, fullscreen, high-refresh support
+### M8 · `emu-player` + `emu-input` 🔨 in progress (U1–U6 landed)
+* ✅ **U1 `emu-input`** — keymapping engine: 12 BlueStacks controls (tap
+  spot, repeated tap w/ rate + tap count, d-pad, aim-pan-and-shoot with
+  fire-with-left-click + fire point + sensitivity X/Y + suspend key, free
+  look, script, swipe, zoom, tilt, MOBA d-pad, MOBA skill pad with
+  quick/auto/manual cast + cancel key + dead zone, rotate), multi-touch
+  streams, modifier combo bindings (`Ctrl + 8`), zero-dep scheme JSON
+* ✅ **U2 `emu-ui`** — std-only HTTP server + BlueStacks-style web shell:
+  window chrome, side rail, live display, controls editor panel
+* ✅ **U3 guest I/O** — framebuffer MMIO device (versioned XRGB frames →
+  web client) + touch queue device (engine output → guest input hardware)
+* ✅ **U4 BlueStacks-fidelity pass** (researched from BlueStacks 5 docs &
+  screenshots): 12-tile "Add controls" palette with drag & drop, white key
+  pills with nub, blue-circle widgets, gear → advanced-settings modal,
+  Show-keys-on-screen toggle, scheme import/export, shooting-mode pointer
+  lock (aim deltas), inline sensitivity chips
+* ✅ **U5 scheme profile library** — named profiles (create/activate),
+  Ctrl+Shift+Q cycles schemes in-game, persisted to `emu-schemes.json`
+* ✅ **U6 combo bindings** — `Ctrl + 8` capture + engine resolution
+* ⬜ Gamepad mapping tab (needs host gamepad input source)
+* ⬜ Native window shell (currently a browser client over localhost)
+* ⬜ HUD (FPS/instance), fullscreen, high-refresh
+* ⬜ Sidebar buttons wired to guest (back/home/recent, shake, fake GPS)
+
+### U-Next · keymapping polish
+* MOBA hero-dummy calibration helper, tap-spot recording from clicks
+* Per-app scheme profiles (auto-switch on app launch), scheme cloud sync
+* Macro recorder (timeline UI) on top of the recorded event stream
 
 ## Phase 4 — the rest of the BlueStacks feature set
 

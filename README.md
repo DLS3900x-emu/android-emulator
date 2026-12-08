@@ -17,16 +17,16 @@ workspace builds with a stock `rustc` and nothing else.
 | M0 — workspace, build system, CI-ready test harness | ✅ done |
 | M1 — AArch64 interpreter core + devices + boot pipeline | ✅ done |
 | M2 — CPU completion: **stage-1 MMU**, exclusives + LSE atomics (CAS/SWP/LDADD, LDXP/STXP), translation faults | ✅ done |
-| M3 — Linux kernel boot (FP/SIMD, PSCI, WFI, DTB, `--kernel` mode) | 🔨 in progress (57 tests green) |
+| M3 — Linux kernel boot (FP/SIMD, PSCI, WFI, DTB, `--kernel` mode) | 🔨 in progress (support complete, 119 tests green) |
 | M4 — virtio devices (blk / net / input / sound) | ⬜ |
 | M5 — graphics stack (framebuffer → virtio-gpu → 3D) | ⬜ |
 | M6 — Android 13 userspace boot | ⬜ |
 | M7 — **ARM translation layer** (LayerCake-class) | ⬜ |
-| M8 — **player UI/UX + keymapping** (BlueStacks-style) | ⬜ |
+| M8 — **player UI/UX + keymapping** (BlueStacks-style) | 🔨 in progress (controls editor + engine live) |
 | M9 — player features (multi-instance, macros, media, sync) | ⬜ |
 | M10 — hypervisor backends (KVM/WHPX/HVF), JIT, production | ⬜ |
 
-## What works today (milestones 0–3)
+## What works today (milestones 0–3, U1–U6)
 
 * **AArch64 interpreter** — full integer instruction set: data processing
   (immediate / shifted & extended register / 2- & 3-source), bitfield, extract,
@@ -66,15 +66,36 @@ workspace builds with a stock `rustc` and nothing else.
   kernel command line), `emu info`, live UART streaming, exit codes.
 * **Mini-assembler** — build guest firmware/payloads programmatically with
   labels (used by the test suite and future tooling).
+* **Keymapping engine (`emu-input`)** — BlueStacks control set: tap spot,
+  repeated tap (rate + count), d-pad, **aim, pan and shoot** (fire-with-left-
+  click at a configurable fire point, mouse sensitivity X/Y, suspend key),
+  free look, scripts (tap sequences), swipe, zoom, tilt, MOBA d-pad (360°
+  cursor steering), MOBA skill pad (**quick / auto / manual cast**, cancel
+  key, dead zone), rotate; modifier combo bindings (`Ctrl + 8`); zero-dep
+  JSON scheme (de)serialization; named scheme profiles with persistence
+  (`emu-schemes.json`).
+* **BlueStacks-style web UI (`emu-ui`)** — std-only HTTP server + vanilla
+  JS client: window shell (Keyboard-and-mouse / Gamepad tabs, side rail),
+  live guest display (`/api/frame` raw-pixel streaming), **Controls editor**
+  panel with the 12-tile "Add controls" palette (drag & drop), white key
+  pills with nub, blue-circle widgets, gear → advanced-settings modal,
+  scheme dropdown (create/import/export, Ctrl+Shift+Q cycles profiles),
+  Show-keys-on-screen toggle, pointer-lock aim mode (shooting mode), macro
+  recorder, screenshot, rotate, volume.
+* **Guest I/O devices (`emu-devices`)** — framebuffer MMIO (XRGB8888,
+  versioned frames) feeding the web client, and a touch-input queue device
+  (packed down/move/up events) that receives the keymapping engine's output.
 
 ## Quickstart
 
 ```console
-$ cargo test                     # 57 tests: unit + end-to-end firmware boots
+$ cargo test                     # 119 tests: unit + end-to-end firmware boots
 $ cargo build --release
 $ ./target/release/emu run --bin payload.bin --base 0x40000000
 $ ./target/release/emu run --kernel Image --mem 256M --append "console=ttyAMA0"
 $ ./target/release/emu info      # memory map & engine info
+$ ./target/release/emu ui --port 8080   # BlueStacks-style UI (web client)
+$ # open http://127.0.0.1:8080 — controls editor, live display, keymapping
 ```
 
 Build requirements: a Rust toolchain (1.80+) and a C linker. **No crates.io
@@ -84,9 +105,11 @@ access is needed** — the workspace has zero dependencies.
 
 ```
 ┌────────────────────────────────────────────────────────────┐
-│ emu-cli          "emu" binary: run/info commands           │
+│ emu-cli          "emu" binary: run / ui / info commands    │
 ├────────────────────────────────────────────────────────────┤
-│ emu-devices      PL011 UART · GICv2 · generic timer · ...  │
+│ emu-ui           web UI server · shared state · presets    │
+│ emu-input        keymapping engine · schemes · JSON        │
+│ emu-devices      UART · GIC · timer · framebuffer · input  │
 │ emu-loader       ELF64 / flat image loading                │
 ├────────────────────────────────────────────────────────────┤
 │ emu-core         SystemBus (RAM+MMIO) · Machine run loop   │

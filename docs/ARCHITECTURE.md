@@ -22,11 +22,11 @@ same job, own code. On Windows builds the Rust crates can be produced as
 | ARM↔x86 binary translation ("LayerCake") | `emu-translate` (planned) | ⬜ M7 |
 | HD-Player rendering / Hyper-G graphics | `emu-gpu` (planned: host GL/Vulkan translation) | ⬜ M5 |
 | HD-Agent / instance manager | `emu-instances` (planned) | ⬜ M9 |
-| Input hooks / keymapping engine | `emu-input` (planned) | ⬜ M8 |
+| Input hooks / keymapping engine | `emu-input` (BlueStacks control set, schemes, profiles) | ✅ U1/U4–U6 |
 | Macro recorder / script engine | `emu-macro` (planned) | ⬜ M9 |
 | Shared folder / media manager | `emu-media` (planned) | ⬜ M9 |
 | BstDevice / Android glue (adb, camera, GPS, sensors) | `emu-devices` + `emu-adb` (planned) | partial |
-| UI shell (app player, sidebar, settings) | `emu-player` (planned) | ⬜ M8 |
+| UI shell (app player, sidebar, settings) | `emu-ui` (web shell + controls editor) + `emu-player` (native, planned) | 🔨 U2–U5 |
 
 ## emu-cpu — the engine
 
@@ -69,6 +69,8 @@ translation (4 KiB granule, blocks + pages, TLB, fault syndromes).
 | `0x0800_0000` | 192 KiB | GICv3 distributor (`+0x00000`) + redistributor (`+0x10000`: control + SGI frames) |
 | `0x0900_0000` | 4 KiB | PL011 UART0 (console), SPI 33 |
 | `0x0901_0000` | 4 KiB | generic timer register view (PPI 30 / 27) |
+| `0x0902_0000` | 4 KiB | touch-input queue (packed down/move/up events) |
+| `0x0910_0000` | 8 MiB | framebuffer (XRGB8888 pixels @ `+0x1000`, regs @ `+0x00`) |
 | `0x4000_0000` | `--mem` | RAM |
 
 Following `qemu virt` conventions means device trees, Linux boot code and
@@ -82,8 +84,40 @@ Android images port with minimal churn.
   handshake, priority-based acknowledge, level re-pend on EOIR.
 * `GenericTimer` — CNTP/CNTV compare + control, PPI assertion on expiry.
 * `TestFinisher` — CI-friendly VM exit.
+* `FrameBuffer` — guest-writable display surface (WIDTH/HEIGHT/STRIDE/
+  FORMAT/ENABLE/FLUSH regs, XRGB8888 pixels); pixels land in a shared
+  `Screen` the UI serves version-by-version; `rotate` remaps the surface.
+* `InputDevice` — guest-read touch queue (STATUS/POP/CLEAR regs, packed
+  `type:id:x:y:aux` words via `pack_touch`); the keymapping engine's touch
+  stream is injected here and IRQ-ready for the guest.
 * IRQ routing: devices assert bits in a shared `IrqLines` bitmap; the GIC
   samples it. Single-core, level/edge modeled.
+
+## emu-input — keymapping engine (BlueStacks control set)
+
+`Scheme` = named profile of `Control`s + global settings (mouse sensitivity,
+overlay opacity, tap passthrough, show-keys). Controls: tap spot, repeated
+tap (rate + count), d-pad (4-key vector drag), **aim-pan-and-shoot** (mouse
+look drag with sensitivity X/Y, fire-with-left-click tapping a configurable
+fire point, suspend key), free look, script (tap sequences), swipe, zoom
+(two-finger pinch), tilt, MOBA d-pad (360° cursor steering capped at a
+radius), MOBA skill pad (**quick** hold-to-aim / **auto** tap / **manual**
+arm-then-left-click cast, cancel key, dead zone), rotate (two-finger orbit).
+Bindings accept modifier combos (`Ctrl + 8`). Schemes serialize to plain
+JSON via the crate's zero-dep parser/printer; `presets` ships FPS/MOBA/
+casual starting points.
+
+## emu-ui — web shell + controls editor
+
+`UiShared` (shared screen + input sink + engine + profile library) behind a
+std-only HTTP server. Endpoints: `/api/state` (display + embedded scheme),
+`/api/frame` (raw pixels, versioned), `/api/input` (key/pointer/look/scroll
+events → engine → touch stream, mirrored into the guest queue),
+`/api/scheme` + `/api/schemes` + `/api/scheme/activate|cycle` (profile
+library persisted to `emu-schemes.json`), `/api/presets`, `/api/rotate`,
+`/api/settings`, `/api/log`. The vanilla-JS client mirrors the BlueStacks 5
+controls editor: 12-tile drag-and-drop palette, key pills, gear → advanced
+settings, scheme dropdown, Ctrl+Shift+Q cycling, pointer-lock aim mode.
 
 ## emu-loader
 
@@ -99,11 +133,8 @@ filesz/memsz handling, entry point extraction; flat binaries at a fixed base.
   the ARM64 guest (modern Android dropped 32-bit; BlueStacks' LayerCake
   solves the mirror problem), plus the translation core reused later for
   the x86_64/KVM host path.
-* **emu-input (M8)** — keymapping engine: key→touch/axis maps, tap spots,
-  pan/aim (mouse-look), MOBA skill pads, d-pad, shoot mode, smart controls;
-  synthesizes guest input events through the virtio-input device.
-* **emu-player (M8)** — the app-player UI (window, sidebar, settings,
-  keymapping editor, macro recorder UI).
+* **emu-player (M8)** — native app-player window around `emu-ui`'s
+  controls-editor core (the web client is the current shell).
 * **emu-instances (M9)** — multi-instance manager, instance sync.
 * **emu-media (M9)** — host↔guest file exchange, clipboard, screenshots,
   screen recording, fake GPS, camera passthrough.
