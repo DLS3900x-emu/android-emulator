@@ -1,0 +1,8 @@
+/target
+**/*.rs.bk
+*.swp
+.DS_Store
+/out
+
+# runtime state
+emu-schemes.json

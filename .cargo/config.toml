@@ -1,0 +1,9 @@
+# Build configuration for the `emu` workspace.
+#
+# The sandbox ships the `rustc-bin` PyPI toolchain, which does not bundle
+# rust-lld or the self-contained linker bits. Force non-self-contained linking
+# so the system GCC/binutils are used. (An `ld.lld` shim on PATH maps the
+# toolchain's `-fuse-ld=lld` to GNU ld.) A stock rustup toolchain needs none of
+# this, but the flags are harmless there.
+[target.'cfg(all())']
+rustflags = ["-C", "link-self-contained=no"]

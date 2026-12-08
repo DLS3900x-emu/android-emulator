@@ -1,0 +1,9 @@
+[package]
+name = "emu-core"
+description = "VM orchestration: physical memory, MMIO bus, machine run loop, exit reporting"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+emu-cpu = { path = "../emu-cpu" }

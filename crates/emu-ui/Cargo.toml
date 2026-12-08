@@ -1,0 +1,9 @@
+[package]
+name = "emu-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+emu-input = { path = "../emu-input" }
+emu-devices = { path = "../emu-devices" }

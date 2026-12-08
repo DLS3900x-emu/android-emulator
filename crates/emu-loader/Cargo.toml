@@ -1,0 +1,9 @@
+[package]
+name = "emu-loader"
+description = "Executable image loaders: ELF64 AArch64 and flat binaries"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+emu-core = { path = "../emu-core" }
