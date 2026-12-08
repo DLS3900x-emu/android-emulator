@@ -30,6 +30,12 @@ pub struct UiShared {
     pub log: Mutex<Vec<String>>,
     pub volume: Mutex<u32>,
     pub started_ms: u64,
+    /// Named scheme profiles ("Control scheme" dropdown), display order.
+    pub library: Mutex<Vec<Scheme>>,
+    /// Index of the active profile in `library`.
+    pub active: Mutex<usize>,
+    /// Optional persistence path ({active, schemes} JSON), set on load.
+    pub library_path: Mutex<Option<std::path::PathBuf>>,
 }
 
 pub type SharedUi = Arc<UiShared>;
@@ -60,6 +66,9 @@ pub fn new_shared_with_screen(screen: SharedScreen, input_sink: Option<emu_devic
         log: Mutex::new(Vec::new()),
         volume: Mutex::new(80),
         started_ms: now_ms(),
+        library: Mutex::new(emu_input::presets::all()),
+        active: Mutex::new(0),
+        library_path: Mutex::new(None),
     })
 }
 
@@ -109,5 +118,183 @@ impl UiShared {
 
     pub fn set_scheme(&self, scheme: Scheme) {
         *self.engine.lock().unwrap() = KeymapEngine::new(scheme);
+    }
+
+    /// (active name, all profile names) for the dropdown.
+    pub fn scheme_names(&self) -> (String, Vec<String>) {
+        let lib = self.library.lock().unwrap();
+        let cur = *self.active.lock().unwrap();
+        let active = lib.get(cur).map(|s| s.name.clone()).unwrap_or_default();
+        (active, lib.iter().map(|s| s.name.clone()).collect())
+    }
+
+    /// Save `scheme` under its name (upsert), make it active, persist.
+    pub fn save_scheme(&self, scheme: Scheme) -> String {
+        let name = scheme.name.clone();
+        let idx = {
+            let mut lib = self.library.lock().unwrap();
+            match lib.iter().position(|s| s.name == name) {
+                Some(i) => {
+                    lib[i] = scheme.clone();
+                    i
+                }
+                None => {
+                    lib.push(scheme.clone());
+                    lib.len() - 1
+                }
+            }
+        };
+        *self.active.lock().unwrap() = idx;
+        self.set_scheme(scheme);
+        self.persist();
+        name
+    }
+
+    /// Switch to a profile by name (dropdown / Ctrl+Shift+Q).
+    pub fn activate_scheme(&self, name: &str) -> bool {
+        let s = {
+            let lib = self.library.lock().unwrap();
+            lib.iter().position(|s| s.name == name).map(|i| {
+                *self.active.lock().unwrap() = i;
+                lib[i].clone()
+            })
+        };
+        match s {
+            Some(s) => {
+                self.set_scheme(s);
+                self.persist();
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Activate the next profile; returns its name.
+    pub fn cycle_scheme(&self) -> String {
+        let name = {
+            let lib = self.library.lock().unwrap();
+            let cur = *self.active.lock().unwrap();
+            lib.get((cur + 1) % lib.len().max(1))
+                .map(|s| s.name.clone())
+                .unwrap_or_default()
+        };
+        self.activate_scheme(&name);
+        name
+    }
+
+    /// Persist {active, schemes} as JSON (best-effort).
+    pub fn persist(&self) {
+        let path = self.library_path.lock().unwrap().clone();
+        let path = match path {
+            Some(p) => p,
+            None => return,
+        };
+        let body = {
+            let lib = self.library.lock().unwrap();
+            let cur = *self.active.lock().unwrap();
+            let active = lib.get(cur).map(|s| s.name.clone()).unwrap_or_default();
+            format!(
+                "{{\"active\":\"{}\",\"schemes\":[{}]}}",
+                active.replace('\\', "\\\\").replace('"', "\\\""),
+                lib.iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            )
+        };
+        let _ = std::fs::write(path, body);
+    }
+
+    /// Load profiles from `path` ({active, schemes}); keep presets on error.
+    pub fn load_library(&self, path: &std::path::Path) {
+        *self.library_path.lock().unwrap() = Some(path.to_path_buf());
+        let mut want = String::new();
+        if let Ok(text) = std::fs::read_to_string(path) {
+            if let Ok(v) = emu_input::json::parse(&text) {
+                if let Some(items) = v.get("schemes").and_then(|s| s.as_arr()) {
+                    let mut lib = Vec::new();
+                    for item in items {
+                        if let Ok(s) = Scheme::parse(&item.to_string()) {
+                            lib.push(s);
+                        }
+                    }
+                    if !lib.is_empty() {
+                        want = v.get_str("active", "");
+                        *self.library.lock().unwrap() = lib;
+                    }
+                }
+            }
+        }
+        if !want.is_empty() {
+            self.activate_scheme(&want);
+        } else {
+            let first = self
+                .library
+                .lock()
+                .unwrap()
+                .first()
+                .map(|s| s.name.clone())
+                .unwrap_or_default();
+            self.activate_scheme(&first);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn library_upsert_activate_cycle() {
+        let st = new_shared(64, 64);
+        let (active, names) = st.scheme_names();
+        assert_eq!(active, names[0]);
+        assert!(names.len() >= 2);
+
+        // save a new profile -> becomes active and listed
+        let mut s = emu_input::presets::casual_swipes();
+        s.name = "My Profile".into();
+        assert_eq!(st.save_scheme(s), "My Profile");
+        let (active, names) = st.scheme_names();
+        assert_eq!(active, "My Profile");
+        assert!(names.contains(&"My Profile".to_string()));
+        // engine follows the profile
+        assert_eq!(st.engine.lock().unwrap().scheme().name, "My Profile");
+
+        // upsert by name keeps one entry
+        let mut s2 = emu_input::presets::fps_shooter();
+        s2.name = "My Profile".into();
+        st.save_scheme(s2);
+        let (_, names) = st.scheme_names();
+        assert_eq!(names.iter().filter(|n| *n == "My Profile").count(), 1);
+
+        // activate by name + cycle
+        assert!(st.activate_scheme("My Profile"));
+        assert!(!st.activate_scheme("Nope"));
+        let cycled = st.cycle_scheme();
+        assert_ne!(cycled, "My Profile");
+    }
+
+    #[test]
+    fn library_persist_and_reload() {
+        let dir = std::env::temp_dir().join(format!("emu-schemes-{}.json", std::process::id()));
+        let st = new_shared(64, 64);
+        let mut s = emu_input::presets::moba_skills();
+        s.name = "Persisted".into();
+        st.save_scheme(s);
+        // save_scheme persists only after a load sets the path
+        st.load_library(&dir);
+        let mut s2 = emu_input::presets::fps_shooter();
+        s2.name = "Persisted 2".into();
+        st.save_scheme(s2);
+
+        // fresh shared state loads the file
+        let st2 = new_shared(64, 64);
+        st2.load_library(&dir);
+        let (active, names) = st2.scheme_names();
+        assert!(names.contains(&"Persisted 2".to_string()), "{names:?}");
+        assert_eq!(active, "Persisted 2");
+        assert_eq!(st2.engine.lock().unwrap().scheme().name, "Persisted 2");
+        let _ = std::fs::remove_file(&dir);
     }
 }

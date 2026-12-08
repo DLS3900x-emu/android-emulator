@@ -366,6 +366,21 @@ cOver.addEventListener('mousedown', (e) => {
     return;
   }
   if (editMode) {
+    // sensitivity chips (BlueStacks inline x N.NN with chevrons)
+    for (const chip of sensChips) {
+      if (p.x * wpx() >= chip.x && p.x * wpx() <= chip.x + chip.w &&
+          p.y * hpx() >= chip.y && p.y * hpx() <= chip.y + chip.h) {
+        const c = state.scheme.controls[chip.idx];
+        const at = (p.x * wpx() - chip.x) / chip.w;
+        const delta = at < 0.35 ? -0.1 : at > 0.65 ? 0.1 : 0;
+        if (delta && c[chip.field] != null) {
+          c[chip.field] = Math.max(0.1, Math.round((c[chip.field] + delta) * 100) / 100);
+          render(); scheduleSave();
+          addLog(chip.field + ' = ' + c[chip.field].toFixed(2));
+        }
+        return;
+      }
+    }
     // selection handles
     if (selected != null && hitAreas) {
       const d = Math.hypot(p.x - hitAreas.del.x / wpx(), p.y - hitAreas.del.y / hpx());
@@ -626,34 +641,82 @@ function openAdvanced(i) {
   $('adv-close').onclick = $('adv-cancel').onclick;
 }
 
-// ---------- scheme management ----------
-function fillSchemeSelect() {
+// ---------- scheme management (profile library) ----------
+const NEW_PROFILE = '\uFF0B Create a new profile…';
+async function fillSchemeSelect() {
   const sel = $('scheme-select');
+  const lib = await api('/api/schemes').catch(() => ({ active: '', names: [] }));
   sel.innerHTML = '';
-  (state.preset_names || []).forEach((n) => {
+  lib.names.forEach((n) => {
     const o = document.createElement('option');
     o.value = n; o.textContent = n;
-    o.selected = n === state.scheme.name;
+    o.selected = n === lib.active;
     sel.appendChild(o);
   });
+  const o = document.createElement('option');
+  o.value = NEW_PROFILE; o.textContent = NEW_PROFILE;
+  sel.appendChild(o);
 }
 $('scheme-select').addEventListener('change', async () => {
   const name = $('scheme-select').value;
-  const presets = await api('/api/presets');
-  const s = (presets.schemes || []).find((p) => p.name === name);
-  if (s) {
-    state.scheme = s; selected = null;
+  if (name === NEW_PROFILE) {
+    // BlueStacks "Create a new profile": copies the current controls
+    const fresh = prompt('New control scheme name:', (state.scheme.name || 'Profile') + ' copy');
+    $('scheme-select').value = state.scheme.name;
+    if (!fresh) return;
+    const scheme = JSON.parse(JSON.stringify(state.scheme));
+    scheme.name = fresh.trim();
     await api('/api/scheme', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(s),
+      body: JSON.stringify(scheme),
     });
+    state.scheme = scheme;
+    await fillSchemeSelect();
+    render();
+    addLog('profile created: ' + scheme.name);
+    toast('Control scheme "' + scheme.name + '" created');
+    return;
+  }
+  const r = await api('/api/scheme/activate', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name }),
+  }).catch(() => null);
+  if (r && r.ok) {
+    state = await api('/api/state');
+    selected = null;
     render();
     addLog('switched scheme: ' + name);
     toast('Control scheme "' + name + '" loaded');
   }
+  await fillSchemeSelect();
 });
-$('scheme-save').addEventListener('click', () => { scheduleSave(); toast('Scheme saved'); });
+
+// BlueStacks in-game hotkey: Ctrl+Shift+Q cycles control schemes
+window.addEventListener('keydown', (e) => {
+  if (e.ctrlKey && e.shiftKey && (e.key === 'Q' || e.key === 'q')) {
+    e.preventDefault();
+    (async () => {
+      const r = await api('/api/scheme/cycle', { method: 'POST' });
+      state = await api('/api/state');
+      await fillSchemeSelect();
+      render();
+      addLog('scheme cycled → ' + r.name);
+      toast('Control scheme "' + r.name + '"');
+    })();
+  }
+});
+$('scheme-save').addEventListener('click', async () => {
+  await api('/api/scheme', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(state.scheme),
+  });
+  await fillSchemeSelect();
+  toast('Scheme saved');
+  addLog('scheme saved: ' + state.scheme.name);
+});
 $('scheme-export').addEventListener('click', () => {
   const blob = new Blob([JSON.stringify(state.scheme, null, 2)], { type: 'application/json' });
   const a = document.createElement('a');

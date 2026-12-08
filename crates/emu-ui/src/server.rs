@@ -31,6 +31,9 @@ impl UiServer {
             port: actual,
             shared,
         };
+        // restore persisted scheme profiles (BlueStacks-style)
+        s.shared
+            .load_library(std::path::Path::new("emu-schemes.json"));
         let shared = s.shared.clone();
         std::thread::spawn(move || {
             for conn in listener.incoming() {
@@ -129,17 +132,19 @@ fn route(shared: &SharedUi, method: &str, path: &str, query: &str, body: &[u8]) 
         ("GET", "/api/state") => {
             let s = shared.screen.lock().unwrap();
             let touches = shared.touches.lock().unwrap().len();
+            let scheme = shared.engine.lock().unwrap().scheme().clone();
             json(
                 "200 OK",
                 format!(
-                    "{{\"w\":{},\"h\":{},\"version\":{},\"rotation\":{},\"volume\":{},\"touches\":{},\"now\":{}}}",
+                    "{{\"w\":{},\"h\":{},\"version\":{},\"rotation\":{},\"volume\":{},\"touches\":{},\"now\":{},\"scheme\":{}}}",
                     s.w,
                     s.h,
                     s.version,
                     s.rotation,
                     *shared.volume.lock().unwrap(),
                     touches,
-                    now_ms().wrapping_sub(shared.started_ms)
+                    now_ms().wrapping_sub(shared.started_ms),
+                    scheme.to_string()
                 ),
             )
         }
@@ -202,12 +207,55 @@ fn route(shared: &SharedUi, method: &str, path: &str, query: &str, body: &[u8]) 
             let text = String::from_utf8_lossy(body);
             match Scheme::parse(&text) {
                 Ok(s) => {
-                    let name = s.name.clone();
-                    shared.set_scheme(s);
+                    let name = shared.save_scheme(s);
                     json("200 OK", format!("{{\"ok\":true,\"name\":\"{}\"}}", name))
                 }
                 Err(e) => json("400 Bad Request", format!("{{\"error\":\"{}\"}}", e.replace('"', "'"))),
             }
+        }
+
+        // ---- scheme profiles ("Control scheme" dropdown) ----
+        ("GET", "/api/schemes") => {
+            let (active, names) = shared.scheme_names();
+            let arr: Vec<String> = names
+                .iter()
+                .map(|n| format!("\"{}\"", n.replace('\\', "\\\\").replace('"', "\\\"")))
+                .collect();
+            json(
+                "200 OK",
+                format!(
+                    "{{\"active\":\"{}\",\"names\":[{}]}}",
+                    active.replace('\\', "\\\\").replace('"', "\\\""),
+                    arr.join(",")
+                ),
+            )
+        }
+
+        ("POST", "/api/scheme/activate") => {
+            let text = String::from_utf8_lossy(body);
+            match emu_input::json::parse(&text) {
+                Ok(v) => {
+                    let name = v.get_str("name", "");
+                    if shared.activate_scheme(&name) {
+                        json("200 OK", format!("{{\"ok\":true,\"name\":\"{}\"}}", name))
+                    } else {
+                        json(
+                            "404 Not Found",
+                            format!(
+                                "{{\"error\":\"no such control scheme '{}' \"}}",
+                                name.replace('"', "'")
+                            ),
+                        )
+                    }
+                }
+                Err(e) => json("400 Bad Request", format!("{{\"error\":\"{}\"}}", e.replace('"', "'"))),
+            }
+        }
+
+        // Ctrl+Shift+Q in-game scheme switch
+        ("POST", "/api/scheme/cycle") => {
+            let name = shared.cycle_scheme();
+            json("200 OK", format!("{{\"ok\":true,\"name\":\"{}\"}}", name))
         }
 
         ("GET", "/api/presets") => {
@@ -252,7 +300,6 @@ fn route(shared: &SharedUi, method: &str, path: &str, query: &str, body: &[u8]) 
 
 /// Parse `{"events":[{"type":"key","key":"W","down":true}, ...]}`.
 fn parse_input_events(text: &str) -> Result<Vec<HostEvent>, String> {
-    use emu_input::json::Json;
     let v = emu_input::json::parse(text)?;
     let arr = v.get("events").and_then(|e| e.as_arr()).unwrap_or(&[]);
     let mut out = Vec::new();
