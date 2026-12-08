@@ -15,4 +15,4 @@ pub mod keymap;
 pub mod presets;
 
 pub use engine::{HostEvent, KeymapEngine, TouchEvent};
-pub use keymap::{Control, Scheme};
+pub use keymap::{CastMode, Control, Scheme, ScriptStep};

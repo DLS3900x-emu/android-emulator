@@ -270,14 +270,12 @@ fn parse_input_events(text: &str) -> Result<Vec<HostEvent>, String> {
             "scroll" => out.push(HostEvent::Scroll {
                 dy: e.get_num("dy", 0.0) as i32,
             }),
-            "look" => {
-                // mouse-look deltas ride on pointer for the engine
-                let _dx = e.get_num("dx", 0.0);
-                let _dy = e.get_num("dy", 0.0);
-            }
+            "look" => out.push(HostEvent::Look {
+                dx: e.get_num("dx", 0.0) as f32,
+                dy: e.get_num("dy", 0.0) as f32,
+            }),
             other => return Err(format!("unknown event type '{}'", other)),
         }
-        let _ = Json::Null;
     }
     Ok(out)
 }
