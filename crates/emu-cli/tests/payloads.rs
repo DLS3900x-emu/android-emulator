@@ -5,6 +5,7 @@
 //! memory bus -> PL011 UART / test finisher devices -> run loop.
 
 use emu_cpu::asm::{cond, words_to_bytes, Asm};
+use emu_cpu::bus::{Bus, MemSize};
 use emu_cpu::sysreg;
 use emu_core::ExitReason;
 use emu_devices::default_machine;
@@ -271,4 +272,123 @@ fn elf_image_boots() {
     let report = machine.run(100_000);
     assert_eq!(report.reason, ExitReason::Device { code: 0 });
     assert_eq!(handles.take_uart_output(), b"elf");
+}
+
+// ---------------------------------------------------------------------------
+// M2: stage-1 address translation (MMU)
+// ---------------------------------------------------------------------------
+
+/// Boot `asm` on a fresh 4 MiB machine, letting the host plant page-table
+/// entries `(phys_addr, descriptor)` before starting. Returns the finished
+/// machine so tests can inspect raw memory / FAR / etc.
+fn boot_and_run_with(
+    asm: &mut Asm,
+    max_steps: u64,
+    tables: &[(u64, u64)],
+) -> (emu_core::RunReport, emu_core::Machine, Vec<u8>) {
+    let (mut machine, handles) = default_machine(4 * 1024 * 1024);
+    for &(pa, desc) in tables {
+        machine.bus.write(pa, MemSize::B8, desc).unwrap();
+    }
+    let words = std::mem::take(asm).build().expect("assembly failed");
+    let bytes = words_to_bytes(&words);
+    let img = load_flat(&mut machine.bus, &bytes, emu_core::memmap::RAM_BASE).unwrap();
+    machine.cpu.pc = img.entry;
+    machine.cpu.sp = emu_core::memmap::RAM_BASE + 4 * 1024 * 1024 - 0x1000;
+    let report = machine.run(max_steps);
+    let out = handles.take_uart_output();
+    (report, machine, out)
+}
+
+/// Prologue: program TTBR0/TTBR1/TCR and set SCTLR_EL1.M = 1.
+/// x0 is clobbered; leaves MMU on with 4 KiB granule, T0SZ = T1SZ = 25.
+fn enable_mmu(a: &mut Asm, ttbr0: u32, ttbr1: Option<u32>) {
+    a.movz(0, ttbr0, 16); // TTBR0_EL1 = ttbr0 << 16
+    a.msr(sysreg::keys::TTBR0_EL1, 0);
+    if let Some(t1) = ttbr1 {
+        a.movz(0, t1, 16);
+        a.msr(sysreg::keys::TTBR1_EL1, 0);
+    }
+    a.movz(0, 25, 0) // TCR = T0SZ=25 | T1SZ=25<<16 | TG1=4K (bits 31:30 = 10)
+        .movk(0, 0x8019, 16);
+    a.msr(sysreg::keys::TCR_EL1, 0);
+    a.mrs(1, sysreg::keys::SCTLR_EL1);
+    a.movz(2, 1, 0);
+    a.orr_reg(1, 1, 2);
+    a.msr(sysreg::keys::SCTLR_EL1, 1);
+}
+
+#[test]
+fn mmu_enable_and_translate() {
+    const TTBR0: u64 = emu_core::memmap::RAM_BASE as u64 + 0x30_0000; // 0x4030_0000
+    const TTBR1: u64 = emu_core::memmap::RAM_BASE as u64 + 0x38_0000; // 0x4038_0000
+    // High VA 0xFFFF_FFE0_0000_0000 lives in the TTBR1 regime (T1SZ = 25).
+    const HIGH: u64 = 0xFFFF_FFE0_0000_0000;
+
+    // Host-built tables: TTBR0 = 2 x 1 GiB identity blocks; the TTBR1 L1 entry
+    // selected by HIGH = 1 GiB block at PA 0x4000_0000. 0x401 = AF | block.
+    let l1_index_high = (HIGH >> 30) & 0x1FF;
+    let tables = [
+        (TTBR0, 0x0000_0000 | 0x401),
+        (TTBR0 + 8, 0x4000_0000 | 0x401),
+        (TTBR1 + l1_index_high * 8, 0x4000_0000 | 0x401),
+    ];
+
+    let mut a = Asm::new();
+    enable_mmu(&mut a, 0x4030, Some(0x4038));
+    // Store "mmu ok" through the high VA at offset 0x200 -> PA 0x4000_0200.
+    a.movz(0, 0, 0).movk(0, 0xFFE0, 32).movk(0, 0xFFFF, 48); // x0 = HIGH
+    for (i, c) in b"mmu ok".iter().enumerate() {
+        a.movz(2, *c as u32, 0);
+        a.strb(2, 0, 0x200 + i as u64);
+    }
+    // Read it back through the same mapping and print over UART.
+    uart_base(&mut a); // x9 = UART0
+    for i in 0..6u64 {
+        a.ldrb(3, 0, 0x200 + i);
+        a.strb(3, 9, 0);
+    }
+    finish_ok(&mut a);
+
+    let (report, mut machine, out) = boot_and_run_with(&mut a, 100_000, &tables);
+    assert_eq!(report.reason, ExitReason::Device { code: 0 });
+    assert_eq!(out, b"mmu ok");
+    // The bytes landed at PA 0x4000_2000 via the translated high VA.
+    let mut got = [0u8; 6];
+    for (i, g) in got.iter_mut().enumerate() {
+        *g = machine
+            .bus
+            .read(emu_core::memmap::RAM_BASE as u64 + 0x200 + i as u64, MemSize::B1)
+            .unwrap() as u8;
+    }
+    assert_eq!(&got, b"mmu ok");
+}
+
+#[test]
+fn data_abort_on_unmapped_va() {
+    const TTBR0: u64 = emu_core::memmap::RAM_BASE as u64 + 0x30_0000;
+
+    // L1 table: entry 0 unmapped (VA 0x5000 faults), entry 1 identity-maps the
+    // GiB holding code/stack so fetching keeps working with the MMU on.
+    let tables = [(TTBR0, 0u64), (TTBR0 + 8, 0x4000_0000 | 0x401)];
+
+    let mut a = Asm::new();
+    enable_mmu(&mut a, 0x4030, None);
+    // Instruction #10 (counting from 0): the faulting load.
+    a.movz(3, 0x5000, 0);
+    a.ldr_x(4, 3, 0);
+    finish_ok(&mut a); // never reached
+
+    let (report, mut machine, _) = boot_and_run_with(&mut a, 100_000, &tables);
+    match report.reason {
+        ExitReason::Exception(e) => {
+            assert_eq!(e.class, emu_cpu::ec::DATA_ABORT_SAME_EL);
+            // ISS = WnR(0) | DFSC = translation fault L1 (0b000101).
+            assert_eq!(e.iss, 0b000101);
+            assert_eq!(e.elr, emu_core::memmap::RAM_BASE as u64 + 10 * 4);
+        }
+        other => panic!("expected data abort, got {other:?}"),
+    }
+    // FAR_EL1 records the faulting virtual address.
+    assert_eq!(machine.cpu.sysregs.read(sysreg::keys::FAR_EL1), 0x5000);
 }

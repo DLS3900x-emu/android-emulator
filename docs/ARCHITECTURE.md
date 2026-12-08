@@ -34,8 +34,9 @@ same job, own code. On Windows builds the Rust crates can be produced as
   SP_ELx, exclusive monitor, system registers (`SysRegs`).
 * `exec::execute()` — decoder/executor matching the ARM ARM top-level
   encoding groups (bits 28:25, with the B/BL immediate-overlap quirk
-  handled). Integer instruction set complete for boot workloads; FP/SIMD,
-  LSE atomics and the MMU land in M2.
+  handled). Integer instruction set complete for boot workloads; LSE
+  atomics, pair exclusives and the stage-1 MMU landed in M2. FP/SIMD
+  lands in M3.
 * Exception model: SVC/BRK/HLT + bus faults with ESR/ELR/SPSR; vectors via
   `VBAR_EL1` when installed, otherwise reported to the host (`ExitReason`).
 * `asm` — label-based mini-assembler used by tests and (later) synthesized
@@ -44,10 +45,11 @@ same job, own code. On Windows builds the Rust crates can be produced as
   with devices through `Arc` so the sysreg view and the MMIO view never
   diverge.
 
-**Planned evolution (M2, M10):** stage-1 translation (page tables, TLB
-cache), FP/SIMD register file + FPCR/FPSR, LSE atomics, then a
-threaded-code/JIT backend behind the same `Cpu` API, and optional
-hardware-virtualization backends (KVM/WHPX/HVF) for same-ISA guests.
+**Planned evolution (M3, M10):** FP/SIMD register file + FPCR/FPSR, GICv3
+sysregs + PSCI stubs, then a threaded-code/JIT backend behind the same
+`Cpu` API, and optional hardware-virtualization backends (KVM/WHPX/HVF)
+for same-ISA guests. The M2 `mmu` module already provides stage-1
+translation (4 KiB granule, blocks + pages, TLB, fault syndromes).
 
 ## emu-core — memory & machine
 

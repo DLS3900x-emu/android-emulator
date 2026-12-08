@@ -18,6 +18,7 @@
 pub mod asm;
 pub mod bus;
 pub mod exec;
+pub mod mmu;
 pub mod sysreg;
 
 pub use bus::{Bus, BusError, MemSize};
@@ -92,9 +93,10 @@ pub enum StepResult {
 
 /// AArch64 execution state (EL0/EL1 subset).
 ///
-/// The interpreter models a single processing element. The MMU is not modelled
-/// yet (flat physical addressing, as in early boot with the MMU off); the
-/// translation engine lands in a later milestone.
+/// The interpreter models a single processing element with a stage-1 MMU
+/// (VMSAv8-64, 4 KiB granule): when SCTLR_EL1.M = 1 all data accesses and
+/// instruction fetches translate through the TTBR0/TTBR1 tables and faults
+/// surface as data/instruction aborts with proper ESR/FAR syndrome values.
 pub struct Cpu {
     /// General-purpose registers X0-X30.
     pub x: [u64; 31],
@@ -110,6 +112,8 @@ pub struct Cpu {
     pub sp_el: [u64; 4],
     /// System registers.
     pub sysregs: SysRegs,
+    /// Stage-1 address translation (MMU).
+    pub mmu: mmu::Mmu,
     /// Exclusive monitor: address of the open exclusive access, if any.
     pub exclusive: Option<u64>,
     /// Instructions retired by this CPU.
@@ -127,6 +131,7 @@ impl Cpu {
             el: 1,
             sp_el: [0; 4],
             sysregs,
+            mmu: mmu::Mmu::new(),
             exclusive: None,
             steps: 0,
         }
@@ -268,13 +273,77 @@ impl Cpu {
         if insn_addr & 0x3 != 0 {
             return self.raise_sync(ec::PC_ALIGN, 0, insn_addr);
         }
-        let word = match bus.read(insn_addr, MemSize::B4) {
-            Ok(v) => v as u32,
-            Err(_) => return self.raise_sync(ec::INSN_ABORT_SAME_EL, 0, insn_addr),
+        let word = match self.fetch(bus, insn_addr) {
+            Ok(v) => v,
+            Err(f) => return self.raise_fault(f, insn_addr),
         };
         self.pc = insn_addr.wrapping_add(4);
         self.steps += 1;
         exec::execute(self, bus, word, insn_addr)
+    }
+
+    // ---- translated memory access --------------------------------------
+
+    /// Translate + read `size` bytes at `va` (byte-wise across page splits).
+    pub fn load(&mut self, bus: &mut dyn Bus, va: u64, size: MemSize) -> Result<u64, mmu::Fault> {
+        let n = size.bytes();
+        if (va & 0xfff) + n > 0x1000 {
+            let mut val = 0u64;
+            for i in 0..n {
+                let b = self.load(bus, va.wrapping_add(i), MemSize::B1)?;
+                val |= b << (8 * i);
+            }
+            return Ok(val);
+        }
+        let pa = self.mmu.translate(bus, &mut self.sysregs, self.el, va, mmu::Access::Read)?;
+        bus.read(pa, size)
+            .map_err(|_| mmu::Fault::external(va, mmu::Access::Read))
+    }
+
+    /// Translate + write `size` bytes at `va`.
+    pub fn store(
+        &mut self,
+        bus: &mut dyn Bus,
+        va: u64,
+        size: MemSize,
+        val: u64,
+    ) -> Result<(), mmu::Fault> {
+        let n = size.bytes();
+        if (va & 0xfff) + n > 0x1000 {
+            for i in 0..n {
+                self.store(
+                    bus,
+                    va.wrapping_add(i),
+                    MemSize::B1,
+                    (val >> (8 * i)) & 0xff,
+                )?;
+            }
+            return Ok(());
+        }
+        let pa = self.mmu.translate(bus, &mut self.sysregs, self.el, va, mmu::Access::Write)?;
+        bus.write(pa, size, val)
+            .map_err(|_| mmu::Fault::external(va, mmu::Access::Write))
+    }
+
+    /// Translate + fetch one instruction word.
+    fn fetch(&mut self, bus: &mut dyn Bus, va: u64) -> Result<u32, mmu::Fault> {
+        let pa = self
+            .mmu
+            .translate(bus, &mut self.sysregs, self.el, va, mmu::Access::Exec)?;
+        bus.read(pa, MemSize::B4)
+            .map(|v| v as u32)
+            .map_err(|_| mmu::Fault::external(va, mmu::Access::Exec))
+    }
+
+    /// Convert a translation fault into a synchronous exception (sets FAR).
+    pub fn raise_fault(&mut self, f: mmu::Fault, elr: u64) -> StepResult {
+        self.sysregs.write(sysreg::keys::FAR_EL1, f.far);
+        let (class, iss) = if f.exec {
+            (ec::INSN_ABORT_SAME_EL, f.fsc as u32)
+        } else {
+            (ec::DATA_ABORT_SAME_EL, ((f.write as u32) << 6) | f.fsc as u32)
+        };
+        self.raise_sync(class, iss, elr)
     }
 }
 
@@ -300,6 +369,7 @@ impl TestBus {
         }
     }
 
+    #[allow(dead_code)] // handy for upcoming decode/executor tests
     pub fn load_words(&mut self, base: u64, words: &[u32]) {
         for (i, w) in words.iter().enumerate() {
             for b in 0..4u64 {

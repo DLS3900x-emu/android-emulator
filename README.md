@@ -15,9 +15,9 @@ workspace builds with a stock `rustc` and nothing else.
 | milestone | state |
 |---|---|
 | M0 — workspace, build system, CI-ready test harness | ✅ done |
-| M1 — AArch64 interpreter core + devices + boot pipeline | ✅ done (26 tests green) |
-| M2 — CPU completion (MMU, FP/SIMD, LSE atomics, more sysregs) | ⬜ next |
-| M3 — Linux kernel boot | ⬜ |
+| M1 — AArch64 interpreter core + devices + boot pipeline | ✅ done |
+| M2 — CPU completion: **stage-1 MMU**, exclusives + LSE atomics (CAS/SWP/LDADD, LDXP/STXP), translation faults | ✅ done (41 tests green) |
+| M3 — Linux kernel boot (FP/SIMD, GICv3, PSCI, DTB, virtio transport) | ⬜ next |
 | M4 — virtio devices (blk / net / input / sound) | ⬜ |
 | M5 — graphics stack (framebuffer → virtio-gpu → 3D) | ⬜ |
 | M6 — Android 13 userspace boot | ⬜ |
@@ -26,7 +26,7 @@ workspace builds with a stock `rustc` and nothing else.
 | M9 — player features (multi-instance, macros, media, sync) | ⬜ |
 | M10 — hypervisor backends (KVM/WHPX/HVF), JIT, production | ⬜ |
 
-## What works today (milestone 1)
+## What works today (milestone 2)
 
 * **AArch64 interpreter** — full integer instruction set: data processing
   (immediate / shifted & extended register / 2- & 3-source), bitfield, extract,
@@ -35,6 +35,14 @@ workspace builds with a stock `rustc` and nothing else.
   (B/BL/B.cond/CBZ/TBZ/BR/BLR/RET/ERET), system instructions (MRS/MSR,
   HINT/barriers, MSR-imm PSTATE ops, DC ZVA), exceptions (SVC/BRK/HLT with
   ESR/ELR/SPSR and VBAR vectoring).
+* **Stage-1 MMU (VMSAv8-64, 4 KiB granule)** — TTBR0/TTBR1 regimes, 1 GiB /
+  2 MiB blocks and 4 KiB pages, AF/AP/UXN/PXN permission checks, TLB with
+  invalidation on TTBR/TCR/SCTLR writes and TLBI ops, translation/access-flag/
+  permission faults surfaced as data & instruction aborts with correct
+  ESR ISS (DFSC/WnR) and FAR_EL1.
+* **Exclusives & LSE atomics** — LDXR/STXR/LDAXR/STLXR/LDAR/STLR,
+  LDXP/STXP pair exclusives, CAS family, SWP / LDADD / LDCLR / LDEOR /
+  LDSET / LDSMAX / LDSMIN / LDUMAX / LDUMIN.
 * **Machine** — physical memory bus (RAM + MMIO with alignment rules),
   run loop with step budgets and exit reporting.
 * **Devices** — PL011 UART (console), GICv2 interrupt controller (priority
@@ -48,7 +56,7 @@ workspace builds with a stock `rustc` and nothing else.
 ## Quickstart
 
 ```console
-$ cargo test                     # 26 tests: unit + end-to-end firmware boots
+$ cargo test                     # 41 tests: unit + end-to-end firmware boots
 $ cargo build --release
 $ ./target/release/emu run --bin payload.bin --base 0x40000000
 $ ./target/release/emu run --elf kernel.elf --mem 512M --steps 100000

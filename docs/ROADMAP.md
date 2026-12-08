@@ -11,15 +11,19 @@ Crate layout, zero-dependency build, test harness, CI-ready.
 ### M1 · AArch64 interpreter core ✅
 CPU state + decoder/executor (integer set), system registers, exceptions,
 PL011/GICv2/timer/finisher devices, ELF + flat loaders, `emu` CLI,
-mini-assembler, end-to-end firmware tests (26 green).
+mini-assembler, end-to-end firmware tests (41 green).
 
-### M2 · CPU completion
-* MMU: stage-1 translation, page tables (4K/16K/64K), TLB cache, faults
-  with full DFSC/IFSC syndromes
+### M2 · CPU completion ✅
+* ✅ MMU: stage-1 VMSAv8-64 translation (4 KiB granule; 1 GiB/2 MiB blocks
+  + 4 KiB pages), TTBR0/TTBR1 regimes, TLB cache + invalidation (TTBR/TCR/
+  SCTLR writes, TLBI ops), faults with DFSC/IFSC syndromes surfaced as data/
+  instruction aborts (ESR ISS WnR field + FAR_EL1)
+* ✅ LSE atomics (CAS/SWP/LDADD-family), LDXP/STXP pair exclusives,
+  register-offset load/store vs LSE decode disambiguation (bits 11:10)
 * FP/SIMD: register file, scalar+NEON subset used by Android userspace
-* LSE atomics (CAS/SWP/LDADD…), LDXP/STXP, prefetch semantics
-* More sysregs: generic timer v8.1, GICv3 sysregs, PSCI stubs
-* Performance groundwork: decode caching, hot-block profiling
+  → folded into M3 (kernel + userspace boot need it)
+* More sysregs: GICv3 sysregs, PSCI stubs → M3 with the Linux boot work
+* Performance groundwork: decode caching, hot-block profiling → later
 
 ### M3 · Linux kernel boot
 * Boot upstream `Image` + DTB to a serial prompt

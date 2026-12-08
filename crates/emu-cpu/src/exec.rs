@@ -772,12 +772,17 @@ fn exec_load_store(cpu: &mut Cpu, bus: &mut dyn Bus, insn: u32, insn_addr: u64) 
     let rn = bits(insn, 9, 5);
     let base = cpu.gpr_sp(rn);
 
+    // LSE atomics (SWP / LDADD-family): size 111 000 A R 1 Rs op 00 Rn Rt
+    if bits(insn, 29, 24) == 0b111000 && bits(insn, 21, 21) == 1 && bits(insn, 11, 10) == 0b00 {
+        return exec_atomic(cpu, bus, insn, insn_addr);
+    }
+
     // address + optional writeback
     let (addr, writeback) = if bits(insn, 25, 24) == 0b01 {
         // unsigned scaled immediate
         let imm12 = bits(insn, 21, 10) as u64;
         (base.wrapping_add(imm12 << size), None)
-    } else if bits(insn, 21, 21) == 1 {
+    } else if bits(insn, 21, 21) == 1 && bits(insn, 11, 10) == 0b10 {
         // register offset
         let rm = bits(insn, 20, 16);
         let option = bits(insn, 15, 13);
@@ -798,9 +803,8 @@ fn exec_load_store(cpu: &mut Cpu, bus: &mut dyn Bus, insn: u32, insn_addr: u64) 
     let res = if opc == 0 {
         // store
         let val = cpu.gpr(rt);
-        match bus.write(addr, memsize, val) {
-            Ok(()) => {}
-            Err(e) => return data_abort(cpu, insn_addr, e),
+        if let Err(f) = cpu.store(bus, addr, memsize, val) {
+            return cpu.raise_fault(f, insn_addr);
         }
         StepResult::Continue
     } else {
@@ -824,9 +828,9 @@ fn do_load(
     rt: u32,
     insn_addr: u64,
 ) -> StepResult {
-    let raw = match bus.read(addr, memsize) {
+    let raw = match cpu.load(bus, addr, memsize) {
         Ok(v) => v,
-        Err(e) => return data_abort(cpu, insn_addr, e),
+        Err(f) => return cpu.raise_fault(f, insn_addr),
     };
     match opc {
         0b01 => {
@@ -852,14 +856,56 @@ fn do_load(
     StepResult::Continue
 }
 
-fn data_abort(_cpu: &Cpu, insn_addr: u64, e: crate::BusError) -> StepResult {
-    let _ = e;
-    StepResult::Exception(crate::Exception {
-        class: crate::ec::DATA_ABORT_SAME_EL,
-        iss: 0,
-        elr: insn_addr,
-        target_el: 1,
-    })
+/// LSE atomic memory operations (ARMv8.1): SWP / LDADD / LDCLR / LDEOR /
+/// LDSET / LDSMAX / LDSMIN / LDUMAX / LDUMIN (plus ST-only forms via Rt=31).
+fn exec_atomic(cpu: &mut Cpu, bus: &mut dyn Bus, insn: u32, insn_addr: u64) -> StepResult {
+    let size = bits(insn, 31, 30);
+    if size < 2 {
+        return unknown(cpu, insn, insn_addr); // byte/half atomics: later
+    }
+    let op = bits(insn, 15, 12);
+    let rs = bits(insn, 20, 16);
+    let rt = bits(insn, 4, 0);
+    let rn = bits(insn, 9, 5);
+    let addr = cpu.gpr_sp(rn);
+    let memsize = MemSize::from_log2(size).unwrap();
+    let src = cpu.gpr(rs);
+    let old = match cpu.load(bus, addr, memsize) {
+        Ok(v) => v,
+        Err(f) => return cpu.raise_fault(f, insn_addr),
+    };
+    let w = if size == 3 { old } else { old as u32 as u64 };
+    let s = if size == 3 { src } else { src as u32 as u64 };
+    let new = match op {
+        0b0000 => w.wrapping_add(s), // LDADD
+        0b0001 => w & !s,            // LDCLR
+        0b0010 => w ^ s,             // LDEOR
+        0b0011 => w | s,             // LDSET
+        0b0100 | 0b0101 => {
+            // LDSMAX / LDSMIN (signed at the access width)
+            let (a, b) = if size == 3 {
+                (w as i64, s as i64)
+            } else {
+                (w as u32 as i32 as i64, s as u32 as i32 as i64)
+            };
+            (if op == 4 { a.max(b) } else { a.min(b) }) as u64
+        }
+        0b0110 | 0b0111 => {
+            // LDUMAX / LDUMIN
+            if op == 6 { w.max(s) } else { w.min(s) }
+        }
+        0b1000 => s, // SWP
+        _ => return unknown(cpu, insn, insn_addr),
+    };
+    if let Err(f) = cpu.store(bus, addr, memsize, new) {
+        return cpu.raise_fault(f, insn_addr);
+    }
+    if size == 3 {
+        cpu.set_gpr(rt, old);
+    } else {
+        cpu.set_gpr_w(rt, old as u32);
+    }
+    StepResult::Continue
 }
 
 // ---------------------------------------------------------------------------
@@ -902,13 +948,13 @@ fn exec_load_store_pair_exclusive(
 
             let result = if l != 0 {
                 // loads
-                let raw1 = match bus.read(addr, elem) {
+                let raw1 = match cpu.load(bus, addr, elem) {
                     Ok(v) => v,
-                    Err(e) => return data_abort(cpu, insn_addr, e),
+                    Err(f) => return cpu.raise_fault(f, insn_addr),
                 };
-                let raw2 = match bus.read(addr.wrapping_add(step), elem) {
+                let raw2 = match cpu.load(bus, addr.wrapping_add(step), elem) {
                     Ok(v) => v,
-                    Err(e) => return data_abort(cpu, insn_addr, e),
+                    Err(f) => return cpu.raise_fault(f, insn_addr),
                 };
                 if opc == 0b10 {
                     cpu.set_gpr(rt, raw1);
@@ -926,11 +972,11 @@ fn exec_load_store_pair_exclusive(
                 // stores
                 let v1 = cpu.gpr(rt);
                 let v2 = cpu.gpr(rt2);
-                if let Err(e) = bus.write(addr, elem, v1) {
-                    return data_abort(cpu, insn_addr, e);
+                if let Err(f) = cpu.store(bus, addr, elem, v1) {
+                    return cpu.raise_fault(f, insn_addr);
                 }
-                if let Err(e) = bus.write(addr.wrapping_add(step), elem, v2) {
-                    return data_abort(cpu, insn_addr, e);
+                if let Err(f) = cpu.store(bus, addr.wrapping_add(step), elem, v2) {
+                    return cpu.raise_fault(f, insn_addr);
                 }
                 StepResult::Continue
             };
@@ -940,68 +986,146 @@ fn exec_load_store_pair_exclusive(
             }
             result
         }
-        0b001 if bits(insn, 21, 21) == 0 => {
-            // exclusive / load-acquire / store-release
+        0b001 => {
+            // exclusive / load-acquire / store-release / pair-exclusive / CAS
             let size = bits(insn, 31, 30);
             let l = bits(insn, 22, 22);
             let o1 = bits(insn, 23, 23);
+            let o2 = bits(insn, 21, 21);
             let o0 = insn >> 15 & 1;
             let rn = bits(insn, 9, 5);
             let rt = bits(insn, 4, 0);
             let addr = cpu.gpr_sp(rn);
             let memsize = MemSize::from_log2(size).unwrap();
 
-            if o1 == 1 {
-                // LDAR / STLR (and LDAPR when o0=1) — plain access on this model
+            if o2 == 0 {
+                // single-register exclusive / ordered
+                if o1 == 1 {
+                    // LDAR / STLR (and LDAPR when o0=1) — plain access here
+                    if l != 0 {
+                        let raw = match cpu.load(bus, addr, memsize) {
+                            Ok(v) => v,
+                            Err(f) => return cpu.raise_fault(f, insn_addr),
+                        };
+                        if size == 3 {
+                            cpu.set_gpr(rt, raw);
+                        } else {
+                            cpu.set_gpr_w(rt, raw as u32);
+                        }
+                    } else {
+                        let val = cpu.gpr(rt);
+                        if let Err(f) = cpu.store(bus, addr, memsize, val) {
+                            return cpu.raise_fault(f, insn_addr);
+                        }
+                    }
+                    return StepResult::Continue;
+                }
                 if l != 0 {
-                    let raw = match bus.read(addr, memsize) {
+                    // LDXR / LDAXR
+                    let raw = match cpu.load(bus, addr, memsize) {
                         Ok(v) => v,
-                        Err(e) => return data_abort(cpu, insn_addr, e),
+                        Err(f) => return cpu.raise_fault(f, insn_addr),
                     };
+                    cpu.exclusive = Some(addr);
                     if size == 3 {
                         cpu.set_gpr(rt, raw);
                     } else {
                         cpu.set_gpr_w(rt, raw as u32);
                     }
                 } else {
+                    // STXR / STLXR: Rs (bits 20:16) = status, Rt = value
+                    let rs = bits(insn, 20, 16);
                     let val = cpu.gpr(rt);
-                    if let Err(e) = bus.write(addr, memsize, val) {
-                        return data_abort(cpu, insn_addr, e);
+                    let ok = cpu.exclusive == Some(addr);
+                    if ok {
+                        if let Err(f) = cpu.store(bus, addr, memsize, val) {
+                            return cpu.raise_fault(f, insn_addr);
+                        }
+                        cpu.exclusive = None;
                     }
+                    cpu.set_gpr_w(rs, if ok { 0 } else { 1 });
                 }
+                let _ = o0;
                 return StepResult::Continue;
             }
 
-            if l != 0 {
-                // LDXR / LDAXR
-                let raw = match bus.read(addr, memsize) {
-                    Ok(v) => v,
-                    Err(e) => return data_abort(cpu, insn_addr, e),
-                };
-                cpu.exclusive = Some(addr);
-                if size == 3 {
-                    cpu.set_gpr(rt, raw);
-                } else {
-                    cpu.set_gpr_w(rt, raw as u32);
-                }
-            } else {
-                // STXR / STLXR: Rs (bits 20:16) = status, Rt = value
+            // o2 == 1. Classification: bit23=1 -> single CAS; else bit31=1 ->
+            // pair exclusives (LDXP/STXP); else CASP (unimplemented).
+            if o1 == 1 {
+                // CAS / CASA / CASL / CASAL: Xs (Rs) = expected + result,
+                // Xt (Rt) = desired value.
                 let rs = bits(insn, 20, 16);
-                let val = cpu.gpr(rt);
-                let ok = cpu.exclusive == Some(addr);
-                if ok {
-                    if let Err(e) = bus.write(addr, memsize, val) {
-                        return data_abort(cpu, insn_addr, e);
+                let expected = cpu.gpr(rs);
+                let desired = cpu.gpr(rt);
+                let old = match cpu.load(bus, addr, memsize) {
+                    Ok(v) => v,
+                    Err(f) => return cpu.raise_fault(f, insn_addr),
+                };
+                let old_cmp = if size == 3 { old } else { old as u32 as u64 };
+                if old_cmp == expected {
+                    if let Err(f) = cpu.store(bus, addr, memsize, desired) {
+                        return cpu.raise_fault(f, insn_addr);
                     }
                     cpu.exclusive = None;
                 }
-                cpu.set_gpr_w(rs, if ok { 0 } else { 1 });
+                if size == 3 {
+                    cpu.set_gpr(rs, old);
+                } else {
+                    cpu.set_gpr_w(rs, old as u32);
+                }
+                let _ = o0;
+                return StepResult::Continue;
             }
-            let _ = o0;
-            StepResult::Continue
-        }
-        0b001 if bits(insn, 21, 21) == 1 => {
-            // LSE atomics (CAS/SWP/LDADD...) — not implemented yet
+
+            if insn >> 31 & 1 != 0 {
+                // LDXP / LDAXP / STXP / STLXP (bit31=1 distinguishes from CASP)
+                let elem = if insn >> 30 & 1 != 0 {
+                    MemSize::B8
+                } else {
+                    MemSize::B4
+                };
+                if l != 0 {
+                    // LDXP: Rt2 = bits 20:16, Rt = bits 4:0
+                    let rt2 = bits(insn, 20, 16);
+                    let raw1 = match cpu.load(bus, addr, elem) {
+                        Ok(v) => v,
+                        Err(f) => return cpu.raise_fault(f, insn_addr),
+                    };
+                    let raw2 = match cpu.load(bus, addr.wrapping_add(elem.bytes()), elem) {
+                        Ok(v) => v,
+                        Err(f) => return cpu.raise_fault(f, insn_addr),
+                    };
+                    cpu.exclusive = Some(addr);
+                    if elem == MemSize::B8 {
+                        cpu.set_gpr(rt, raw1);
+                        cpu.set_gpr(rt2, raw2);
+                    } else {
+                        cpu.set_gpr_w(rt, raw1 as u32);
+                        cpu.set_gpr_w(rt2, raw2 as u32);
+                    }
+                } else {
+                    // STXP: Rs = bits 20:16 (status), Rt2 = 14:10, Rt = 4:0
+                    let rs = bits(insn, 20, 16);
+                    let rt2 = bits(insn, 14, 10);
+                    let v1 = cpu.gpr(rt);
+                    let v2 = cpu.gpr(rt2);
+                    let ok = cpu.exclusive == Some(addr);
+                    if ok {
+                        if let Err(f) = cpu.store(bus, addr, elem, v1) {
+                            return cpu.raise_fault(f, insn_addr);
+                        }
+                        if let Err(f) = cpu.store(bus, addr.wrapping_add(elem.bytes()), elem, v2) {
+                            return cpu.raise_fault(f, insn_addr);
+                        }
+                        cpu.exclusive = None;
+                    }
+                    cpu.set_gpr_w(rs, if ok { 0 } else { 1 });
+                }
+                let _ = o0;
+                return StepResult::Continue;
+            }
+
+            // CASP and friends: not implemented yet
             unknown(cpu, insn, insn_addr)
         }
         _ => unknown(cpu, insn, insn_addr),
@@ -1172,10 +1296,13 @@ fn exec_system(cpu: &mut Cpu, bus: &mut dyn Bus, insn: u32, _insn_addr: u64) -> 
                 let block = 64u64;
                 let aligned = addr & !(block - 1);
                 for off in (0..block).step_by(8) {
-                    let _ = bus.write(aligned.wrapping_add(off), MemSize::B8, 0);
+                    let _ = cpu.store(bus, aligned.wrapping_add(off), MemSize::B8, 0);
                 }
+            } else if crn == 7 {
+                // TLBI variants (VMALLE1, VAE1, ASIDE1, ...) — flush the TLB
+                cpu.mmu.invalidate_all();
             }
-            // IC IALLU, TLBI*, AT*: NOP in this model
+            // IC IALLU, AT*: NOP in this model
         }
         _ => {
             // MRS / MSR (register)
@@ -1200,7 +1327,17 @@ fn exec_system(cpu: &mut Cpu, bus: &mut dyn Bus, insn: u32, _insn_addr: u64) -> 
                         cpu.pstate = (cpu.pstate & !0x3C0) | (val & 0x3C0);
                     }
                     sysreg::keys::SP_EL0 => cpu.sp_el[0] = val,
-                    _ => cpu.sysregs.write(key, val),
+                    _ => {
+                        cpu.sysregs.write(key, val);
+                        // translation-state changes must invalidate the TLB
+                        if key == sysreg::keys::TTBR0_EL1
+                            || key == sysreg::keys::TTBR1_EL1
+                            || key == sysreg::keys::TCR_EL1
+                            || key == sysreg::keys::SCTLR_EL1
+                        {
+                            cpu.mmu.invalidate_all();
+                        }
+                    }
                 }
             }
         }
@@ -1236,4 +1373,97 @@ fn exec_branch_register(cpu: &mut Cpu, insn: u32) -> StepResult {
         return unknown(cpu, insn, cpu.pc.wrapping_sub(4));
     }
     StepResult::Continue
+}
+
+// ---------------------------------------------------------------------------
+// group 0100 smoke tests: LSE atomics + pair exclusives (decode hazards)
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bus::Bus;
+    use crate::sysreg::{SharedCounter, SharedTimer, TimerRegs};
+    use crate::{SysRegs, TestBus};
+    use std::sync::atomic::AtomicU64;
+    use std::sync::{Arc, Mutex};
+
+    fn cpu_bus(prog: &[u32], mem: &[(u64, u64)]) -> (Cpu, TestBus) {
+        let counter: SharedCounter = Arc::new(AtomicU64::new(0));
+        let timer: SharedTimer = Arc::new(Mutex::new(TimerRegs::default()));
+        let mut cpu = Cpu::new(SysRegs::new(counter, timer));
+        cpu.pc = 0x4000_0000;
+        let mut bus = TestBus::new();
+        for (i, w) in prog.iter().enumerate() {
+            let a = 0x4000_0000 + (i as u64) * 4;
+            bus.write(a, MemSize::B4, *w as u64).unwrap();
+        }
+        for &(a, v) in mem {
+            bus.write(a, MemSize::B8, v).unwrap();
+        }
+        (cpu, bus)
+    }
+
+    #[test]
+    fn swp_and_ldadd() {
+        // SWP x1, x2, [x0]; LDADD x2, x3, [x0]
+        let prog = [0xF822_8001u32, 0xF822_0003];
+        let (mut cpu, mut bus) = cpu_bus(&prog, &[(0x1000, 5)]);
+        cpu.set_gpr(0, 0x1000);
+        cpu.set_gpr(2, 99);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(bus.read(0x1000, MemSize::B8).unwrap(), 99); // SWP stores Rs
+        assert_eq!(cpu.gpr(1), 5); // SWP returns the old value
+        cpu.set_gpr(2, 3);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(bus.read(0x1000, MemSize::B8).unwrap(), 102); // 99 + 3
+        assert_eq!(cpu.gpr(3), 99); // LDADD returns the old value
+    }
+
+    #[test]
+    fn cas_success_and_mismatch() {
+        // CAS x1, x2, [x0]
+        let prog = [0xC8A1_7C02u32, 0xC8A1_7C02];
+        let (mut cpu, mut bus) = cpu_bus(&prog, &[(0x1000, 5)]);
+        cpu.set_gpr(0, 0x1000);
+        cpu.set_gpr(1, 5); // expected == memory -> swap
+        cpu.set_gpr(2, 7); // desired
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(bus.read(0x1000, MemSize::B8).unwrap(), 7);
+        assert_eq!(cpu.gpr(1), 5); // old value
+        cpu.set_gpr(1, 6); // expected != memory -> no swap
+        cpu.set_gpr(2, 9);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(bus.read(0x1000, MemSize::B8).unwrap(), 7); // unchanged
+        assert_eq!(cpu.gpr(1), 7); // still the old value
+    }
+
+    #[test]
+    fn ldxp_stxp_pair() {
+        // LDXP x1, x2, [x3]; STXP w0, x4, x5, [x3]
+        let prog = [0xC862_7C61u32, 0xC824_1464];
+        let (mut cpu, mut bus) = cpu_bus(&prog, &[(0x1000, 0xAA), (0x1008, 0xBB)]);
+        cpu.set_gpr(3, 0x1000);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.gpr(1), 0xAA);
+        assert_eq!(cpu.gpr(2), 0xBB);
+        cpu.set_gpr(4, 11);
+        cpu.set_gpr(5, 22);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.gpr(0), 0); // STXP status: success
+        assert_eq!(bus.read(0x1000, MemSize::B8).unwrap(), 11);
+        assert_eq!(bus.read(0x1008, MemSize::B8).unwrap(), 22);
+    }
+
+    #[test]
+    fn register_offset_load_not_confused_with_lse() {
+        // LDR x1, [x0, x2, lsl #3] must decode as a register-offset load,
+        // not as an LSE atomic (the bits 11:10 == 0b10 discriminator).
+        let prog = [0xF862_7801u32];
+        let (mut cpu, mut bus) = cpu_bus(&prog, &[(0x2000, 0x1234)]);
+        cpu.set_gpr(0, 0x1000);
+        cpu.set_gpr(2, 0x200); // offset 0x200 << 3 = 0x1000
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.gpr(1), 0x1234);
+    }
 }
