@@ -1,0 +1,153 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>emu — Android Emulator</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="app">
+  <!-- title bar -->
+  <header id="topbar">
+    <div class="brand"><span class="logo">▶</span> emu <span class="sep">|</span> <span class="muted">Android emulator</span></div>
+    <div class="tab active">🎮 Games</div>
+    <div class="tab">🏠 Home</div>
+    <div class="spacer"></div>
+    <div id="fps" class="pill">— fps</div>
+    <button class="winbtn" id="btn-full" title="Fullscreen">⛶</button>
+    <button class="winbtn" id="btn-min" title="Minimize">─</button>
+    <button class="winbtn close" title="Close">✕</button>
+  </header>
+
+  <div id="main">
+    <!-- left icon rail (BlueStacks sidebar) -->
+    <nav id="rail">
+      <button class="railbtn active" id="rb-controls" title="Game controls (keymapping)">🎮<span>Controls</span></button>
+      <button class="railbtn" id="rb-shot" title="Screenshot">📷<span>Shot</span></button>
+      <button class="railbtn" id="rb-rotate" title="Rotate display">🔄<span>Rotate</span></button>
+      <button class="railbtn" id="rb-volume" title="Volume">🔊<span>Volume</span></button>
+      <button class="railbtn" id="rb-macro" title="Macro recorder">⏱<span>Macro</span></button>
+      <button class="railbtn" id="rb-settings" title="Settings">⚙<span>Settings</span></button>
+      <button class="railbtn" id="rb-multi" title="Multi-instance manager">🗂<span>Instances</span></button>
+    </nav>
+
+    <!-- device screen -->
+    <section id="stage">
+      <div id="screen-wrap">
+        <canvas id="frame"></canvas>
+        <canvas id="overlay"></canvas>
+        <div id="badge">preview wallpaper — no guest display attached</div>
+      </div>
+      <div id="stage-foot">
+        <span id="screen-res" class="muted">—</span>
+        <div class="spacer"></div>
+        <label class="toggle"><input type="checkbox" id="edit-mode" checked> Edit controls</label>
+        <button class="btn" id="btn-focus">⌨ Capture keys</button>
+      </div>
+    </section>
+
+    <!-- right panel: game controls editor -->
+    <aside id="panel">
+      <div class="panel-head">
+        <h2>Game Controls</h2>
+        <button class="btn ghost" id="panel-close">✕</button>
+      </div>
+
+      <div class="psection">
+        <label>Controls preset</label>
+        <div class="row">
+          <select id="scheme-select"></select>
+          <button class="btn" id="scheme-apply">Apply</button>
+        </div>
+      </div>
+
+      <div class="psection">
+        <label>Add control</label>
+        <div class="palette">
+          <button data-add="tap">● Tap spot</button>
+          <button data-add="repeated-tap">⚡ Rapid tap</button>
+          <button data-add="dpad">✥ D-pad</button>
+          <button data-add="pan-aim">✛ Aim / pan</button>
+          <button data-add="swipe">➞ Swipe</button>
+          <button data-add="zoom">◌ Zoom</button>
+          <button data-add="skill-pad">✦ Skill pad</button>
+        </div>
+      </div>
+
+      <div class="psection" id="sel-editor">
+        <label>Selected control</label>
+        <div id="sel-empty" class="muted">Click a control on the screen (or add one).</div>
+        <div id="sel-body" style="display:none">
+          <div class="row"><span class="k">Type</span><span id="sel-type">—</span></div>
+          <div class="row"><span class="k">Key bind</span>
+            <button class="btn bind" id="sel-bind">press a key…</button>
+          </div>
+          <div class="row"><span class="k">Position</span>
+            <input type="range" id="sel-x" min="0" max="1" step="0.01"> <input type="range" id="sel-y" min="0" max="1" step="0.01">
+          </div>
+          <div class="row" id="sel-param-row"><span class="k" id="sel-param-name">Param</span>
+            <input type="range" id="sel-param" min="0" max="1" step="0.01">
+          </div>
+          <div class="row">
+            <button class="btn danger" id="sel-delete">Delete</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="psection">
+        <label>Scheme settings</label>
+        <div class="row"><span class="k">Mouse sensitivity</span><input type="range" id="set-sens" min="0.2" max="3" step="0.1" value="1"></div>
+        <div class="row"><span class="k">Overlay opacity</span><input type="range" id="set-opacity" min="0.1" max="1" step="0.05" value="0.8"></div>
+        <div class="row"><span class="k">Tap passthrough</span><input type="checkbox" id="set-passthrough" checked></div>
+        <div class="row">
+          <button class="btn primary" id="scheme-save">Save scheme</button>
+          <button class="btn" id="scheme-export">Export</button>
+          <button class="btn" id="scheme-import">Import</button>
+        </div>
+      </div>
+
+      <div class="psection">
+        <label>Event monitor</label>
+        <div id="event-log" class="log"></div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- floating popups -->
+  <div class="popup" id="pop-volume" style="display:none">
+    <h3>Volume</h3>
+    <input type="range" id="volume-slider" min="0" max="100" value="80">
+    <div class="muted" id="volume-val">80%</div>
+  </div>
+  <div class="popup" id="pop-macro" style="display:none">
+    <h3>Macro recorder</h3>
+    <div class="muted">Records keymapping sessions for replay (event monitor below shows live input).</div>
+    <div class="row">
+      <button class="btn" id="macro-rec">⏺ Record</button>
+      <button class="btn" id="macro-play">▶ Replay</button>
+      <button class="btn" id="macro-save">💾 Save</button>
+    </div>
+    <div id="macro-status" class="muted">Idle</div>
+  </div>
+  <div class="popup" id="pop-settings" style="display:none">
+    <h3>Settings</h3>
+    <div class="row"><span class="k">Device profile</span>
+      <select id="dev-profile"><option>Phone (1080×1920)</option><option selected>Tablet (1280×800)</option><option>Custom</option></select>
+    </div>
+    <div class="row"><span class="k">GPU mode</span>
+      <select><option>Software (interpreter)</option><option>Host-assisted (soon)</option></select>
+    </div>
+    <div class="row"><span class="k">Frame limiter</span><input type="checkbox" id="frame-limit" checked></div>
+    <div class="muted">More device settings land with the graphics stack milestone.</div>
+  </div>
+  <div class="popup" id="pop-multi" style="display:none">
+    <h3>Instance manager</h3>
+    <div class="muted">Multiple emulator instances arrive after the single-instance core is feature-complete.</div>
+    <div class="row"><div class="instance active">🟢 Nougat 32-bit <span class="muted">running</span></div></div>
+    <div class="row"><button class="btn">+ New instance</button></div>
+  </div>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

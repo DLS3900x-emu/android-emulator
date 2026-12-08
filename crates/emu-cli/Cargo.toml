@@ -14,3 +14,5 @@ emu-cpu = { path = "../emu-cpu" }
 emu-core = { path = "../emu-core" }
 emu-devices = { path = "../emu-devices" }
 emu-loader = { path = "../emu-loader" }
+emu-ui = { path = "../emu-ui" }
+emu-input = { path = "../emu-input" }

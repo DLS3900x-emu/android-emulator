@@ -33,6 +33,7 @@ USAGE:
     emu run --elf <file> [--mem <size>] [--steps <n>] [--quiet]
     emu run --bin <file> [--base <addr>] [--mem <size>] [--steps <n>] [--quiet]
     emu run --kernel <Image> [--append \"cmdline\"] [--mem <size>] [--steps <n>]
+    emu ui [--port <port>] [--width <px>] [--height <px>]
     emu info
 
 OPTIONS:
@@ -89,6 +90,43 @@ fn parse_args() -> Result<Option<RunArgs>, String> {
             println!("\ndefault memory map (RAM sized by --mem):\n");
             print!("{}", machine.bus.describe());
             Ok(None)
+        }
+        "ui" => {
+            let mut port: u16 = 8080;
+            let mut w: u32 = 640;
+            let mut h: u32 = 360;
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--port" => {
+                        i += 1;
+                        port = args
+                            .get(i)
+                            .ok_or("--port needs a value")?
+                            .parse()
+                            .map_err(|_| "bad --port")?;
+                    }
+                    "--width" => {
+                        i += 1;
+                        w = args
+                            .get(i)
+                            .ok_or("--width needs a value")?
+                            .parse()
+                            .map_err(|_| "bad --width")?;
+                    }
+                    "--height" => {
+                        i += 1;
+                        h = args
+                            .get(i)
+                            .ok_or("--height needs a value")?
+                            .parse()
+                            .map_err(|_| "bad --height")?;
+                    }
+                    other => return Err(format!("unknown ui option '{other}'")),
+                }
+                i += 1;
+            }
+            run_ui(port, w, h);
         }
         "run" => {
             let mut r = RunArgs {
@@ -261,6 +299,18 @@ fn run(args: RunArgs) -> Result<ExitCode, String> {
         }
         ExitReason::BudgetExhausted => ExitCode::from(3),
     })
+}
+
+/// Launch the BlueStacks-style web UI (game-controls editor + shell).
+/// Blocks forever serving the UI.
+fn run_ui(port: u16, w: u32, h: u32) -> ! {
+    let shared = emu_ui::new_shared(w, h);
+    let server = emu_ui::UiServer::bind(port, shared).expect("cannot bind UI port");
+    eprintln!("[emu] UI listening on http://0.0.0.0:{}/", server.port);
+    eprintln!("[emu] game-controls editor: toggle widgets on the screen, bind keys in the right panel");
+    loop {
+        std::thread::park();
+    }
 }
 
 fn main() -> ExitCode {

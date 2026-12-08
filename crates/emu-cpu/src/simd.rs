@@ -1871,7 +1871,7 @@ fn exec_three_diff(cpu: &mut Cpu, insn: u32, scalar: bool, insn_addr: u64) -> St
         let base = if q { count } else { 0 };
         let mut out: u128 = 0;
         for i in 0..count {
-            let mut x = elem_get(a, base + i, s_e);
+            let x = elem_get(a, base + i, s_e);
             let mut y = elem_get(b, base + i, s_e);
             let mut acc: u128 = 0;
             let mut k = 0;

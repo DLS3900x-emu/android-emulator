@@ -111,7 +111,7 @@ impl Control {
     pub fn to_json(&self) -> Json {
         let mut o: Vec<(String, Json)> = vec![("type".into(), Json::Str(self.type_name().into()))];
         let s = |v: &str| Json::Str(v.to_string());
-        let n = |v: f32| Json::Num(v as f64);
+        let n = |v: f32| Json::Num((v as f64 * 10000.0).round() / 10000.0);
         match self {
             Control::Tap { key, x, y } => {
                 o.push(("key".into(), s(key)));
