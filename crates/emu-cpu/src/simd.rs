@@ -1541,6 +1541,376 @@ fn exec_pair_scalar(cpu: &mut Cpu, ts: Ts, esz: u32, insn: u32) {
     cpu.set_vreg(rd, r as u128);
 }
 
+// ===== Phase B: shift by immediate =====
+
+fn exec_shift_imm(cpu: &mut Cpu, insn: u32, scalar: bool, insn_addr: u64) -> StepResult {
+    let u = (insn >> 29) & 1;
+    let q = (insn >> 30) & 1 == 1;
+    let op5 = (insn >> 11) & 0x1f;
+    let imm7 = (insn >> 16) & 0x7f;
+    let rn = (insn >> 5) & 0x1f;
+    let rd = insn & 0x1f;
+
+    if imm7 < 8 {
+        return unk(insn, insn_addr); // immh == 0: unallocated
+    }
+    let esz = imm7.ilog2() - 3;
+    let narrow = matches!(op5, 0b10000 | 0b10001 | 0b10010 | 0b10011);
+    let wide = op5 == 0b10100;
+    // wide/narrow have B/H/S destinations only; scalar plain shifts are D-only
+    // (scalar SQSHL/UQSHL/SQSHLU take B/H/S/D).
+    if (narrow || wide) && esz == 3 {
+        return unk(insn, insn_addr);
+    }
+    if scalar && !narrow && esz != 3 && op5 != 0b01110 && op5 != 0b01100 {
+        return unk(insn, insn_addr);
+    }
+    // SRI (01000) and SQSHLU (01100) exist only for U = 1
+    if (op5 == 0b01000 || op5 == 0b01100) && u == 0 {
+        return unk(insn, insn_addr);
+    }
+
+    let rsh = (16u32 << esz) - imm7;
+    let lsh = imm7 - (8u32 << esz);
+
+    if narrow {
+        // Dest elements are `esz` wide (8 << esz bits), source elements are
+        // twice that; 8 >> esz source elements cover the full 128-bit source.
+        // Q=1 writes the HIGH half and preserves the low (SHRN2 semantics).
+        let src_e = 1u32 << (esz + 1);
+        let dst_e = 1u32 << esz;
+        let count = 8 >> esz;
+        let m = if scalar { 1 } else { count };
+        let base = if scalar || !q { 0 } else { count };
+        // Signed sources: SQSHRUN/SQRSHRUN (u=1, 1000x), SQSHRN/SQRSHRN (u=0, 1001x).
+        let fam = op5 >> 1;
+        let signed_src = (fam == 0b1000 && u == 1) || (fam == 0b1001 && u == 0);
+        let rounding = op5 & 1 == 1;
+        let sat_s = fam == 0b1001 && u == 0;
+        let sat_u = u == 1 && (fam == 0b1000 || fam == 0b1001);
+        let mut d = cpu.vreg(rd);
+        let a = cpu.vreg(rn);
+        for i in 0..m {
+            let x = elem_get(a, i, src_e);
+            let mut v = if signed_src {
+                sext(x, 16 << esz) as i128
+            } else {
+                x as i128
+            };
+            if rounding {
+                v += 1i128 << (rsh - 1);
+            }
+            let shifted = v >> rsh;
+            let r = if sat_s {
+                sat_signed(shifted, 8 << esz)
+            } else if sat_u {
+                sat_unsigned(shifted, 8 << esz)
+            } else {
+                shifted as u64 & mask_for(8 << esz)
+            };
+            elem_set(&mut d, base + i, dst_e, r);
+        }
+        if scalar {
+            cpu.set_vreg(rd, d & mask_for(8 << esz) as u128);
+        } else if q {
+            cpu.set_vreg(rd, d);
+        } else {
+            cpu.set_vreg(rd, d & u64::MAX as u128);
+        }
+        return StepResult::Continue;
+    }
+
+    if wide {
+        // SSHLL/USHLL: source is the low (Q=0) or high (Q=1) 64-bit half;
+        // destination elements are twice as wide and fill the register.
+        let src_e = 1u32 << esz;
+        let dst_e = 1u32 << (esz + 1);
+        let count = 8 >> esz;
+        let a = cpu.vreg(rn);
+        let src = if q { (a >> 64) as u64 } else { a as u64 };
+        let mut out: u128 = 0;
+        for i in 0..count {
+            let x = elem_get(src as u128, i, src_e);
+            let v = if u == 0 {
+                sext(x, 8 << esz) as i128
+            } else {
+                x as i128
+            };
+            elem_set(&mut out, i, dst_e, ((v << lsh) as u64) & mask_for(16 << esz));
+        }
+        cpu.set_vreg(rd, out);
+        return StepResult::Continue;
+    }
+
+    // Plain per-element ops (SSHR/USHR/.../SHL/SLI/SQSHL family).
+    let e = 1u32 << esz;
+    let bits = 8 << esz;
+    let n = if scalar {
+        1
+    } else if q {
+        16 >> esz
+    } else {
+        8 >> esz
+    };
+    let mut d = cpu.vreg(rd);
+    let a = cpu.vreg(rn);
+    for i in 0..n {
+        let x = elem_get(a, i, e);
+        let sx = sext(x, bits) as i128;
+        let r = match op5 {
+            0b00000 => {
+                if u == 0 {
+                    (sx >> rsh) as u64 & mask_for(bits)
+                } else {
+                    ((x as u128) >> rsh) as u64
+                }
+            }
+            0b00010 => {
+                let sh = if u == 0 {
+                    (sx >> rsh) as u64 & mask_for(bits)
+                } else {
+                    ((x as u128) >> rsh) as u64
+                };
+                elem_get(d, i, e).wrapping_add(sh) & mask_for(bits)
+            }
+            0b00100 => {
+                let v = if u == 0 { sx } else { x as i128 };
+                ((v + (1i128 << (rsh - 1))) >> rsh) as u64 & mask_for(bits)
+            }
+            0b00110 => {
+                let v = if u == 0 { sx } else { x as i128 };
+                let sh = ((v + (1i128 << (rsh - 1))) >> rsh) as u64 & mask_for(bits);
+                elem_get(d, i, e).wrapping_add(sh) & mask_for(bits)
+            }
+            0b01000 => {
+                // SRI: keep the top rsh bits, insert the shifted value below
+                let fld = bits - rsh;
+                (elem_get(d, i, e) & (u64::MAX << fld)) | (((x as u128) >> rsh) as u64)
+            }
+            0b01010 if u == 0 => (x << lsh) & mask_for(bits),
+            0b01010 => {
+                // SLI: keep the low lsh bits, insert x's low (bits-lsh) at lsh
+                (elem_get(d, i, e) & mask_for(lsh)) | ((x << lsh) & mask_for(bits))
+            }
+            0b01100 => sat_unsigned(sx << lsh, bits),
+            0b01110 if u == 0 => sat_signed(sx << lsh, bits),
+            0b01110 => sat_unsigned((x as i128) << lsh, bits),
+            _ => return unk(insn, insn_addr),
+        };
+        elem_set(&mut d, i, e, r);
+    }
+    if scalar {
+        cpu.set_vreg(rd, d & mask_for(bits) as u128);
+    } else if q {
+        cpu.set_vreg(rd, d);
+    } else {
+        cpu.set_vreg(rd, d & u64::MAX as u128);
+    }
+    StepResult::Continue
+}
+
+// ===== Phase B: across-lanes =====
+
+fn exec_across(cpu: &mut Cpu, insn: u32, insn_addr: u64) -> StepResult {
+    let u = (insn >> 29) & 1;
+    let q = (insn >> 30) & 1 == 1;
+    let size = (insn >> 22) & 0x3;
+    let op = (insn >> 12) & 0x1f;
+    let rn = (insn >> 5) & 0x1f;
+    let rd = insn & 0x1f;
+    let a = cpu.vreg(rn);
+
+    // FP across: op 01100 = FMAXNMV/FMINNMV, 01111 = FMAXV/FMINV;
+    // size 00 = max family, 10 = min family; U=0 -> H (4H/8H), U=1 -> S (4S).
+    if op == 0b01100 || op == 0b01111 {
+        if size == 0b01 || size == 0b11 || (u == 1 && !q) {
+            return unk(insn, insn_addr);
+        }
+        let esz = if u == 0 { 2 } else { 4 };
+        let n = if q { 16 / esz } else { 8 / esz };
+        let min = size == 0b10;
+        let mut acc = fp_to_f64(elem_get(a, 0, esz), esz);
+        for i in 1..n {
+            let x = fp_to_f64(elem_get(a, i, esz), esz);
+            let pick_x = if x.is_nan() {
+                false
+            } else if acc.is_nan() {
+                true
+            } else if min {
+                x < acc
+            } else {
+                x > acc
+            };
+            if pick_x {
+                acc = x;
+            }
+        }
+        cpu.set_vreg(rd, f64_to_fp(acc, esz) as u128);
+        return StepResult::Continue;
+    }
+
+    if size == 3 {
+        return unk(insn, insn_addr);
+    }
+    let esz = 1u32 << size;
+    let bits = 8 << size;
+    let n = if q { 16 / esz } else { 8 / esz };
+    match (op, u) {
+        // ADDV: wrapping sum truncated to the element size
+        (0b11011, 0) => {
+            let mut sum: u64 = 0;
+            for i in 0..n {
+                sum = sum.wrapping_add(elem_get(a, i, esz));
+            }
+            cpu.set_vreg(rd, (sum & mask_for(bits)) as u128);
+        }
+        // SADDLV (U=0) / UADDLV (U=1): sum to twice the element size
+        (0b00011, u) => {
+            let mut sum: i128 = 0;
+            for i in 0..n {
+                let x = elem_get(a, i, esz);
+                sum += if u == 0 { sext(x, bits) as i128 } else { x as i128 };
+            }
+            cpu.set_vreg(rd, ((sum as u64) & mask_for(bits * 2)) as u128);
+        }
+        // SMAXV / UMAXV
+        (0b01010, u) => {
+            let mut acc = elem_get(a, 0, esz);
+            for i in 1..n {
+                let x = elem_get(a, i, esz);
+                let gt = if u == 0 {
+                    sext(x, bits) > sext(acc, bits)
+                } else {
+                    x > acc
+                };
+                if gt {
+                    acc = x;
+                }
+            }
+            cpu.set_vreg(rd, acc as u128);
+        }
+        // SMINV / UMINV
+        (0b11010, u) => {
+            let mut acc = elem_get(a, 0, esz);
+            for i in 1..n {
+                let x = elem_get(a, i, esz);
+                let lt = if u == 0 {
+                    sext(x, bits) < sext(acc, bits)
+                } else {
+                    x < acc
+                };
+                if lt {
+                    acc = x;
+                }
+            }
+            cpu.set_vreg(rd, acc as u128);
+        }
+        _ => return unk(insn, insn_addr),
+    }
+    StepResult::Continue
+}
+
+// ===== Phase B: permute (UZP/TRN/ZIP), TBL/TBX, EXT =====
+
+fn exec_permute(cpu: &mut Cpu, insn: u32, insn_addr: u64) -> StepResult {
+    let q = (insn >> 30) & 1 == 1;
+    let size = (insn >> 22) & 0x3;
+    let rm = (insn >> 16) & 0x1f;
+    let kind = (insn >> 12) & 0x7;
+    let rn = (insn >> 5) & 0x1f;
+    let rd = insn & 0x1f;
+    let esz = 1u32 << size;
+    if esz == 8 && !q {
+        return unk(insn, insn_addr);
+    }
+    let elements = if q { 16 / esz } else { 8 / esz };
+    let a = cpu.vreg(rn);
+    let b = cpu.vreg(rm);
+    let mut out: u128 = 0;
+    for i in 0..elements {
+        let idx: u32 = match kind {
+            0b001 => 2 * i,                                        // UZP1
+            0b101 => 2 * i + 1,                                    // UZP2
+            0b010 => (i & 1) * elements + (i & !1),                // TRN1
+            0b110 => (i & 1) * elements + (i & !1) + 1,            // TRN2
+            0b011 => (i >> 1) + (i & 1) * elements,                // ZIP1
+            0b111 => ((elements + i) >> 1) + (i & 1) * elements,   // ZIP2
+            _ => return unk(insn, insn_addr),
+        };
+        let v = if idx & elements != 0 { b } else { a };
+        let x = elem_get(v, idx & (elements - 1), esz);
+        elem_set(&mut out, i, esz, x);
+    }
+    if q {
+        cpu.set_vreg(rd, out);
+    } else {
+        cpu.set_vreg(rd, out & u64::MAX as u128);
+    }
+    StepResult::Continue
+}
+
+fn exec_tbl(cpu: &mut Cpu, insn: u32) -> StepResult {
+    let q = (insn >> 30) & 1 == 1;
+    let rm = (insn >> 16) & 0x1f;
+    let len = (insn >> 13) & 0x3;
+    let tbx = (insn >> 12) & 1;
+    let rn = (insn >> 5) & 0x1f;
+    let rd = insn & 0x1f;
+    let n = if q { 16 } else { 8 };
+    let mut d = cpu.vreg(rd);
+    let idx_v = cpu.vreg(rm);
+    for i in 0..n {
+        let idx = elem_get(idx_v, i, 1) as u32;
+        let r = if idx < (len + 1) * 16 {
+            let reg = (rn + idx / 16) % 32;
+            elem_get(cpu.vreg(reg), idx % 16, 1)
+        } else if tbx == 1 {
+            elem_get(d, i, 1) // out of range: element unchanged
+        } else {
+            0 // TBL zeroes out-of-range
+        };
+        elem_set(&mut d, i, 1, r);
+    }
+    if q {
+        cpu.set_vreg(rd, d);
+    } else {
+        cpu.set_vreg(rd, d & u64::MAX as u128);
+    }
+    StepResult::Continue
+}
+
+fn exec_ext(cpu: &mut Cpu, insn: u32) -> StepResult {
+    let q = (insn >> 30) & 1 == 1;
+    let rm = (insn >> 16) & 0x1f;
+    let imm = if q {
+        (insn >> 11) & 0xf
+    } else {
+        (insn >> 11) & 0x7
+    };
+    let rn = (insn >> 5) & 0x1f;
+    let rd = insn & 0x1f;
+    let sh = imm * 8;
+    let a = cpu.vreg(rn);
+    let b = cpu.vreg(rm);
+    let r = if q {
+        if sh == 0 {
+            b
+        } else {
+            (b >> sh) | (a << (128 - sh))
+        }
+    } else {
+        let a64 = a as u64;
+        let b64 = b as u64;
+        if sh == 0 {
+            b64 as u128
+        } else {
+            ((b64 >> sh) | (a64 << (64 - sh))) as u128
+        }
+    };
+    cpu.set_vreg(rd, r);
+    StepResult::Continue
+}
+
 pub fn exec_vec_dp(cpu: &mut Cpu, insn: u32, insn_addr: u64) -> StepResult {
     dp(cpu, insn, insn_addr, false)
 }
@@ -1572,8 +1942,18 @@ fn dp(cpu: &mut Cpu, insn: u32, insn_addr: u64, scalar: bool) -> StepResult {
         return StepResult::Continue;
     }
 
+    let g24 = (insn >> 24) & 0xf;
+    // shift by immediate: bits 27:24 = 1111, bit 10 = 1 — must run before the
+    // three-same/copy fall-through (immh overlaps its bits 23:21)
+    if g24 == 0xf && (insn >> 10) & 1 == 1 {
+        return exec_shift_imm(cpu, insn, scalar, insn_addr);
+    }
+
     if (insn >> 10) & 1 == 1 {
         // three-same (incl. FP-H even-k forms) / SQRDMLAH / copy family
+        if g24 != 0xe {
+            return unk(insn, insn_addr);
+        }
         if let Some(ts) = ts_lookup(u, k, op5) {
             // scalar integer three-same is D-only; scalar FP covers S/D/H
             if scalar && !ts_is_fp(ts) && k != 0b111 {
@@ -1602,7 +1982,7 @@ fn dp(cpu: &mut Cpu, insn: u32, insn_addr: u64, scalar: bool) -> StepResult {
     }
 
     // scalar pairwise (FADDP/ADDP/FMAXP/...): bit 10 = 0, Rm = 20 (FP) / 21 (int)
-    if scalar && (insn >> 21) & 1 == 1 && (rm5 == 0b10000 || rm5 == 0b10001) {
+    if scalar && g24 == 0xe && (insn >> 21) & 1 == 1 && (rm5 == 0b10000 || rm5 == 0b10001) {
         let fam = (insn >> 23) & 1;
         let ts = if rm5 == 0b10001 {
             if op5 == 0b10111 {
@@ -1631,6 +2011,38 @@ fn dp(cpu: &mut Cpu, insn: u32, insn_addr: u64, scalar: bool) -> StepResult {
         };
         exec_pair_scalar(cpu, ts, esz, insn);
         return StepResult::Continue;
+    }
+
+    // across-lanes: bits 21:17 = 11000, bits 11:10 = 10
+    if g24 == 0xe && (insn >> 17) & 0x1f == 0b11000 && (insn >> 10) & 3 == 0b10 {
+        return exec_across(cpu, insn, insn_addr);
+    }
+    // TBL/TBX: bits 23:21 = 000, bit 15 = 0, bits 11:10 = 00, U = 0
+    if g24 == 0xe
+        && u == 0
+        && (insn >> 21) & 7 == 0
+        && (insn >> 15) & 1 == 0
+        && (insn >> 10) & 3 == 0b00
+    {
+        return exec_tbl(cpu, insn);
+    }
+    // EXT: bits 23:21 = 000, bit 15 = 0, bit 10 = 0, U = 1
+    if g24 == 0xe
+        && u == 1
+        && (insn >> 21) & 7 == 0
+        && (insn >> 15) & 1 == 0
+        && (insn >> 10) & 1 == 0
+    {
+        return exec_ext(cpu, insn);
+    }
+    // permute (UZP/TRN/ZIP): bit 21 = 0, bit 15 = 0, bits 11:10 = 10
+    if g24 == 0xe
+        && u == 0
+        && (insn >> 21) & 1 == 0
+        && (insn >> 15) & 1 == 0
+        && (insn >> 10) & 3 == 0b10
+    {
+        return exec_permute(cpu, insn, insn_addr);
     }
 
     // two-reg misc: bit 21 = 1, Rm in {0, 1} (S/D) or {24, 25} (H forms)
@@ -2142,4 +2554,137 @@ mod dp_tests {
         assert_eq!(cpu.step(&mut bus), StepResult::Continue);
         assert_eq!(cpu.vreg(0), 0x1234_5678_9ABC_DF01);
     }
+
+    #[test]
+    fn shift_imm_arith_and_wide() {
+        // SSHR V0.16B, V1.16B, #4 — arithmetic byte shift (words matcher-verified)
+        let (mut cpu, mut bus) = run(&[0x4F0C0420u32]);
+        cpu.set_vreg(1, 0xFF10);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0xFF01); // 0x10>>4=1, sext(0xFF)>>4=0xFF
+        // USHR V0.8H, V1.8H, #8 — logical halfword shift, Q=0 clears high
+        let (mut cpu, mut bus) = run(&[0x2F180420u32]);
+        cpu.set_vreg(1, 0xFF00_1234);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0x00FF_0012); // 0x1234>>8=0x12, 0xFF00>>8=0xFF
+    }
+
+    #[test]
+    fn shift_imm_shl_sqshl() {
+        // SHL V0.4S, V1.4S, #16
+        let (mut cpu, mut bus) = run(&[0x4F305420u32]);
+        cpu.set_vreg(1, 0x0000_0001);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0x0001_0000);
+        // SQSHL V0.16B, V1.16B, #2 — 0x1F<<2 = 0x7C ok, 0x40<<2 saturates to 0x7F
+        let (mut cpu, mut bus) = run(&[0x4F0A7420u32]);
+        cpu.set_vreg(1, 0x401F);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0x7F7C);
+    }
+
+    #[test]
+    fn shift_imm_narrow_sshll() {
+        // SHRN V0.8B, V1.8H, #4 — reads all 8 halfwords, Q=0 keeps low 64
+        let (mut cpu, mut bus) = run(&[0x0F0C8420u32]);
+        cpu.set_vreg(1, 0x1234_1234_1234_1234_1234_1234_1234_1234);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0x2323_2323_2323_2323); // 0x1234>>4 -> 0x23
+        // SSHLL V0.8H, V1.8B, #4 — 0x81 sign-extends to -127, <<4 = 0xF810
+        let (mut cpu, mut bus) = run(&[0x0F0CA420u32]);
+        cpu.set_vreg(1, 0x1081);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0x0100_F810);
+    }
+
+    #[test]
+    fn shift_imm_scalar_d() {
+        // SSHR D0, D1, #1 — arithmetic on the 64-bit lane
+        let (mut cpu, mut bus) = run(&[0x5F7F0420u32]);
+        cpu.set_vreg(1, 0x8000_0000_0000_0004);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0xC000_0000_0000_0002);
+    }
+
+    #[test]
+    fn across_lanes_int() {
+        // ADDV V0.16B, V1.16B — bytes 1..=16 sum to 136
+        let (mut cpu, mut bus) = run(&[0x4E31B820u32]);
+        cpu.set_vreg(1, 0x100F_0E0D_0C0B_0A09_0807_0605_0403_0201);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0x88);
+        // SADDLV V0.8H, V1.16B — 16 x (-1) = -16 -> 0xFFF0
+        let (mut cpu, mut bus) = run(&[0x4E303820u32]);
+        cpu.set_vreg(1, u128::MAX);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0xFFF0);
+        // SMAXV V0.4S, V1.4S — signed max of [-5, 3, -1, 2]
+        let (mut cpu, mut bus) = run(&[0x4EB0A820u32]);
+        cpu.set_vreg(1, 0x0000_0002_FFFF_FFFF_0000_0003_FFFF_FFFB);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 3);
+    }
+
+    #[test]
+    fn across_lanes_fp() {
+        // FMAXV V0.4S, V1.4S — max of [1.5, -2.0, 7.5, 0.25]
+        let (mut cpu, mut bus) = run(&[0x6E30F820u32]);
+        cpu.set_vreg(1, 0x3E80_0000_40F0_0000_C000_0000_3FC0_0000);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(elem_get(cpu.vreg(0), 0, 4), 0x40F0_0000);
+    }
+
+    #[test]
+    fn permute_uzp_trn_zip() {
+        // UZP1 V0.8B, V1.8B, V2.8B — even bytes of each, concatenated
+        let (mut cpu, mut bus) = run(&[0x0E021820u32]);
+        cpu.set_vreg(1, 0x0706_0504_0302_0100);
+        cpu.set_vreg(2, 0x0F0E_0D0C_0B0A_0908);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0x0E0C_0A08_0604_0200);
+        // TRN1 V0.4S, V1.4S, V2.4S — [n0, m0, n2, m2] = [1, 5, 3, 7]
+        let (mut cpu, mut bus) = run(&[0x4E822820u32]);
+        cpu.set_vreg(1, 0x0000_0004_0000_0003_0000_0002_0000_0001);
+        cpu.set_vreg(2, 0x0000_0008_0000_0007_0000_0006_0000_0005);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0x0000_0007_0000_0003_0000_0005_0000_0001);
+        // ZIP1 V0.8B, V1.8B, V2.8B — interleave the low 4 bytes of each
+        let (mut cpu, mut bus) = run(&[0x0E023820u32]);
+        cpu.set_vreg(1, 0x0706_0504_0302_0100);
+        cpu.set_vreg(2, 0x0F0E_0D0C_0B0A_0908);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0x0B03_0A02_0901_0800);
+    }
+
+    #[test]
+    fn tbl_tbx_ext() {
+        // TBL V0.16B, {V1.16B}, V2.16B — idx 0->V1[0], 15->V1[15], 16->0
+        let (mut cpu, mut bus) = run(&[0x4E020020u32]);
+        cpu.set_vreg(1, 0x1F1E_1D1C_1B1A_1918_1716_1514_1312_1110);
+        cpu.set_vreg(2, 0x1010_1010_1010_1010_1010_1010_1010_0F00);
+        cpu.set_vreg(0, u128::MAX);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0x0000_0000_0000_0000_0000_0000_0000_1F10);
+        // TBX V0.16B, {V1.16B}, V2.16B — out-of-range keeps the old byte
+        let (mut cpu, mut bus) = run(&[0x4E021020u32]);
+        cpu.set_vreg(1, 0x1F1E_1D1C_1B1A_1918_1716_1514_1312_1110);
+        cpu.set_vreg(2, 0x1010_1010_1010_1010_1010_1010_1010_0F00);
+        cpu.set_vreg(0, 0xCCCC_CCCC_CCCC_CCCC_CCCC_CCCC_CCCC_CCCC);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0xCCCC_CCCC_CCCC_CCCC_CCCC_CCCC_CCCC_1F10);
+        // TBL V0.16B, {V1.16B,V2.16B}, V3.16B — two-register table (len=1)
+        let (mut cpu, mut bus) = run(&[0x4E032020u32]);
+        cpu.set_vreg(1, 0x1F1E_1D1C_1B1A_1918_1716_1514_1312_1110);
+        cpu.set_vreg(2, 0x2F2E_2D2C_2B2A_2928_2726_2524_2322_2120);
+        cpu.set_vreg(3, 0x2020_2020_2020_2020_2020_2020_1F10_0F00);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0x0000_0000_2F20_1F10);
+        // EXT V0.16B, V1.16B, V2.16B, #4 — bytes V2[4..16] ++ V1[0..4]
+        let (mut cpu, mut bus) = run(&[0x6E022020u32]);
+        cpu.set_vreg(1, 0x1F1E_1D1C_1B1A_1918_1716_1514_1312_1110);
+        cpu.set_vreg(2, 0x2F2E_2D2C_2B2A_2928_2726_2524_2322_2120);
+        assert_eq!(cpu.step(&mut bus), StepResult::Continue);
+        assert_eq!(cpu.vreg(0), 0x1312_1110_2F2E_2D2C_2B2A_2928_2726_2524);
+    }
+
 }
