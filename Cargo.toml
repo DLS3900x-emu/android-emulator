@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/emu-cpu",
+    "crates/emu-core",
+    "crates/emu-devices",
+    "crates/emu-loader",
+    "crates/emu-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+# NOTE: This workspace is intentionally 100% dependency-free (std-only).
+# Every component (CPU interpreter, devices, loaders, tooling) is implemented
+# from scratch in pure Rust. No third-party crates.
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

@@ -1,1 +1,99 @@
-# android-emulator
+# emu — a BlueStacks-class Android emulator, 100% pure Rust
+
+**Goal:** a production-grade Android emulator with the full BlueStacks feature
+set — Android 13, app player, multi-instance, keymapping, macros, media
+manager, and more — implemented **entirely from scratch in pure Rust**. Every
+component that BlueStacks ships as a proprietary DLL has (or will have) a
+clean-room Rust equivalent in this repository. No third-party crates: the
+workspace builds with a stock `rustc` and nothing else.
+
+> This is a long-horizon engineering program built milestone by milestone.
+> See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the plan and current status.
+
+## Status
+
+| milestone | state |
+|---|---|
+| M0 — workspace, build system, CI-ready test harness | ✅ done |
+| M1 — AArch64 interpreter core + devices + boot pipeline | ✅ done (26 tests green) |
+| M2 — CPU completion (MMU, FP/SIMD, LSE atomics, more sysregs) | ⬜ next |
+| M3 — Linux kernel boot | ⬜ |
+| M4 — virtio devices (blk / net / input / sound) | ⬜ |
+| M5 — graphics stack (framebuffer → virtio-gpu → 3D) | ⬜ |
+| M6 — Android 13 userspace boot | ⬜ |
+| M7 — **ARM translation layer** (LayerCake-class) | ⬜ |
+| M8 — **player UI/UX + keymapping** (BlueStacks-style) | ⬜ |
+| M9 — player features (multi-instance, macros, media, sync) | ⬜ |
+| M10 — hypervisor backends (KVM/WHPX/HVF), JIT, production | ⬜ |
+
+## What works today (milestone 1)
+
+* **AArch64 interpreter** — full integer instruction set: data processing
+  (immediate / shifted & extended register / 2- & 3-source), bitfield, extract,
+  move-wide, PC-relative, all load/store forms (unsigned, unscaled, pre/post
+  index, register offset, pair, exclusive, acquire/release), branches
+  (B/BL/B.cond/CBZ/TBZ/BR/BLR/RET/ERET), system instructions (MRS/MSR,
+  HINT/barriers, MSR-imm PSTATE ops, DC ZVA), exceptions (SVC/BRK/HLT with
+  ESR/ELR/SPSR and VBAR vectoring).
+* **Machine** — physical memory bus (RAM + MMIO with alignment rules),
+  run loop with step budgets and exit reporting.
+* **Devices** — PL011 UART (console), GICv2 interrupt controller (priority
+  acknowledge, level/edge), ARM generic timer (CNTP/CNTV + PPIs), test
+  finisher (CI exit).
+* **Loaders** — ELF64 AArch64 (`PT_LOAD`, `.bss` zero-fill) and flat binaries.
+* **CLI** — `emu run --elf/--bin`, `emu info`, live UART streaming, exit codes.
+* **Mini-assembler** — build guest firmware/payloads programmatically with
+  labels (used by the test suite and future tooling).
+
+## Quickstart
+
+```console
+$ cargo test                     # 26 tests: unit + end-to-end firmware boots
+$ cargo build --release
+$ ./target/release/emu run --bin payload.bin --base 0x40000000
+$ ./target/release/emu run --elf kernel.elf --mem 512M --steps 100000
+$ ./target/release/emu info      # memory map & engine info
+```
+
+Build requirements: a Rust toolchain (1.80+) and a C linker. **No crates.io
+access is needed** — the workspace has zero dependencies.
+
+## Architecture (short version)
+
+```
+┌────────────────────────────────────────────────────────────┐
+│ emu-cli          "emu" binary: run/info commands           │
+├────────────────────────────────────────────────────────────┤
+│ emu-devices      PL011 UART · GICv2 · generic timer · ...  │
+│ emu-loader       ELF64 / flat image loading                │
+├────────────────────────────────────────────────────────────┤
+│ emu-core         SystemBus (RAM+MMIO) · Machine run loop   │
+├────────────────────────────────────────────────────────────┤
+│ emu-cpu          AArch64 interpreter · sysregs · assembler │
+└────────────────────────────────────────────────────────────┘
+```
+
+Full design, memory map, and the BlueStacks component ↔ Rust crate mapping:
+[`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+
+## Roadmap order (as committed)
+
+1. **Core emulator** — CPU engine → Linux boot → Android 13 boot
+2. **ARM translation layer** — LayerCake-class binary translation
+3. **UI/UX + keymapping** — BlueStacks-style player, sidebar, keymapping
+   editor (tap, pan/aim, MOBA pads, d-pad, shoot mode), macro recorder
+4. **Everything else BlueStacks has** — multi-instance manager, instance
+   sync, media manager, fake GPS, screenshots/recording, gamepad, eco mode…
+
+## Development notes
+
+* `rustfmt`-clean, `#![forbid(unsafe_code)]` everywhere in the emulation core.
+* The test suite assembles real AArch64 payloads (hello world, recursive
+  Fibonacci over the stack, flag/branch torture, BRK exceptions, sysreg
+  reads) and boots them end-to-end on the full machine.
+* Sandbox quirks (rustc-bin toolchain + GNU ld shim) are documented in
+  `.cargo/config.toml`; a stock rustup toolchain needs none of it.
+
+## License
+
+Apache-2.0.

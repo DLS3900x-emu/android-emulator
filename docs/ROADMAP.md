@@ -1,0 +1,86 @@
+# Roadmap
+
+Sequencing is fixed: **core emulator → ARM translation → UI/UX + keymapping
+(BlueStacks-style) → remaining BlueStacks features → production hardening.**
+
+## Phase 1 — core emulator
+
+### M0 · workspace & harness ✅
+Crate layout, zero-dependency build, test harness, CI-ready.
+
+### M1 · AArch64 interpreter core ✅
+CPU state + decoder/executor (integer set), system registers, exceptions,
+PL011/GICv2/timer/finisher devices, ELF + flat loaders, `emu` CLI,
+mini-assembler, end-to-end firmware tests (26 green).
+
+### M2 · CPU completion
+* MMU: stage-1 translation, page tables (4K/16K/64K), TLB cache, faults
+  with full DFSC/IFSC syndromes
+* FP/SIMD: register file, scalar+NEON subset used by Android userspace
+* LSE atomics (CAS/SWP/LDADD…), LDXP/STXP, prefetch semantics
+* More sysregs: generic timer v8.1, GICv3 sysregs, PSCI stubs
+* Performance groundwork: decode caching, hot-block profiling
+
+### M3 · Linux kernel boot
+* Boot upstream `Image` + DTB to a serial prompt
+* PSCI (CPU_ON/WFI), GIC + timer interrupts, SMP-ready device model
+* Kernel selftests smoke run
+
+### M4 · virtio devices
+* virtio-mmio transport, virtio-blk (rootfs), virtio-net (user-mode stack
+  in Rust: DHCP/DNS/TCP-IP), virtio-input, virtio-sound
+
+### M5 · graphics stack
+* virtio-gpu 2D scanout + host window (framebuffer display)
+* 3D: GLES translation layer ("Hyper-G" equivalent), Vulkan-capable path
+* Render loop, resize/DPI, vsync
+
+### M6 · Android 13 boot
+* Boot an Android 13 (arm64) system image to the launcher
+* binder, ashmem/memfd, sdcardfs/FUSE, adbd integration (`emu-adb`)
+* Audio in/out, camera stub, sensors, GPS
+
+## Phase 2 — ARM translation (after core)
+
+### M7 · `emu-translate` — LayerCake-class translation
+* ARM32 app compatibility on the ARM64 guest (32-bit-only apps on
+  64-bit-only Android, the exact problem BlueStacks' LayerCake solves)
+* Translation core (decode → intermediate → codegen) reusable for the
+  x86_64 hardware-accelerated host path later
+* Compatibility matrix + per-app shims
+
+## Phase 3 — UI/UX + keymapping (BlueStacks-style)
+
+### M8 · `emu-player` + `emu-input`
+* App player window: game view, sidebar (back/home/recent, volume, shake,
+  screenshot, record, location, apk install…), settings screens
+* Keymapping engine + editor: tap spots, pan/aim mouse-look, MOBA skill
+  pads, d-pad, shoot mode (smart aim), multi-tap, key profiles per app
+* On-screen control overlay with drag-and-drop editing, opacity/scale,
+  import/export of keymaps
+* FPS/instance HUD, fullscreen, high-refresh support
+
+## Phase 4 — the rest of the BlueStacks feature set
+
+### M9 · player features
+* Multi-instance manager + instance sync (mirror actions across instances)
+* Macro recorder & script editor (record/replay input, loops, branching)
+* Media manager: host↔guest file exchange, clipboard sharing
+* Fake GPS / location routes, device profiles (phone models), camera
+  passthrough, gamepad support, notifications mirroring
+* Screenshots + screen recording, APK sideloader UI, disk cleanup
+
+### M10 · production hardening
+* KVM / WHPX / Hypervisor.framework backends (same-ISA guests at native
+  speed) with the interpreter as universal fallback
+* JIT for the translation core, profiling, boot time optimization
+* Eco mode (low CPU/GPU when idle), crash reporting, auto-update
+* Packaging (Windows installer + Linux/macOS builds, cdylib DLL surface),
+  signed releases, docs site
+
+## Standing rules
+
+* Pure Rust, zero third-party crates (std only) unless a milestone
+  explicitly re-evaluates this.
+* `#![forbid(unsafe_code)]` in all emulation crates.
+* Every milestone lands with tests; end-to-end payload tests gate merges.

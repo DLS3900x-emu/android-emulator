@@ -1,0 +1,8 @@
+[package]
+name = "emu-cpu"
+description = "AArch64 interpreter core (CPU state, decoder, executor, system registers, mini-assembler)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]

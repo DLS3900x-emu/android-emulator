@@ -1,0 +1,234 @@
+//! emu — command line front end for the emulator.
+//!
+//! ```text
+//! emu run --elf <file> [--mem 256M] [--steps N] [--quiet]
+//! emu run --bin <file> --base 0x40000000 [--mem 64M] [--steps N]
+//! emu info
+//! ```
+#![forbid(unsafe_code)]
+
+use emu_core::{memmap, ExitReason, RunReport};
+use emu_devices::default_machine;
+use emu_loader::{load_elf64_aarch64, load_flat};
+use std::process::ExitCode;
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+struct RunArgs {
+    elf: Option<String>,
+    bin: Option<String>,
+    base: u64,
+    mem: u64,
+    steps: u64,
+    quiet: bool,
+}
+
+fn print_usage() {
+    println!(
+        "emu {VERSION} — AArch64 Android emulator engine (pure Rust)
+
+USAGE:
+    emu run --elf <file> [--mem <size>] [--steps <n>] [--quiet]
+    emu run --bin <file> [--base <addr>] [--mem <size>] [--steps <n>] [--quiet]
+    emu info
+
+OPTIONS:
+    --elf <file>     Load an ELF64 AArch64 executable
+    --bin <file>     Load a flat binary at --base
+    --base <addr>    Flat binary load address (default 0x{:x})
+    --mem <size>     RAM size, e.g. 64M, 512K, 1G (default 256M)
+    --steps <n>      Maximum instructions to execute (default unlimited)
+    --quiet          Do not stream UART output
+    --help           Show this help",
+        memmap::RAM_BASE
+    );
+}
+
+fn parse_size(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let (num, mult) = match s.chars().last() {
+        Some('K') | Some('k') => (&s[..s.len() - 1], 1024u64),
+        Some('M') | Some('m') => (&s[..s.len() - 1], 1024 * 1024),
+        Some('G') | Some('g') => (&s[..s.len() - 1], 1024 * 1024 * 1024),
+        _ => (s, 1),
+    };
+    let num = if num.starts_with("0x") || num.starts_with("0X") {
+        u64::from_str_radix(&num[2..], 16).ok()?
+    } else {
+        num.parse::<u64>().ok()?
+    };
+    Some(num * mult)
+}
+
+fn parse_u64(s: &str) -> Option<u64> {
+    let s = s.trim();
+    if s.starts_with("0x") || s.starts_with("0X") {
+        u64::from_str_radix(&s[2..], 16).ok()
+    } else {
+        s.parse::<u64>().ok()
+    }
+}
+
+fn parse_args() -> Result<Option<RunArgs>, String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+        print_usage();
+        return Ok(None);
+    }
+    match args[0].as_str() {
+        "info" => {
+            let (machine, _h) = default_machine(256 * 1024 * 1024);
+            println!("emu {VERSION}");
+            println!("engine: AArch64 interpreter (pure Rust, zero dependencies)");
+            println!("guest:  AArch64, EL1, MMU off (flat physical addressing)");
+            println!("\ndefault memory map (RAM sized by --mem):\n");
+            print!("{}", machine.bus.describe());
+            Ok(None)
+        }
+        "run" => {
+            let mut r = RunArgs {
+                elf: None,
+                bin: None,
+                base: memmap::RAM_BASE,
+                mem: 256 * 1024 * 1024,
+                steps: u64::MAX,
+                quiet: false,
+            };
+            let mut i = 1;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--elf" => {
+                        i += 1;
+                        r.elf = Some(args.get(i).ok_or("--elf needs a value")?.clone());
+                    }
+                    "--bin" => {
+                        i += 1;
+                        r.bin = Some(args.get(i).ok_or("--bin needs a value")?.clone());
+                    }
+                    "--base" => {
+                        i += 1;
+                        let v = args.get(i).ok_or("--base needs a value")?;
+                        r.base = parse_u64(v).ok_or_else(|| format!("bad address: {v}"))?;
+                    }
+                    "--mem" => {
+                        i += 1;
+                        let v = args.get(i).ok_or("--mem needs a value")?;
+                        r.mem = parse_size(v).ok_or_else(|| format!("bad size: {v}"))?;
+                    }
+                    "--steps" => {
+                        i += 1;
+                        let v = args.get(i).ok_or("--steps needs a value")?;
+                        r.steps = parse_u64(v).ok_or_else(|| format!("bad count: {v}"))?;
+                    }
+                    "--quiet" => r.quiet = true,
+                    other => return Err(format!("unknown option: {other}")),
+                }
+                i += 1;
+            }
+            if r.elf.is_none() && r.bin.is_none() {
+                return Err("run needs --elf <file> or --bin <file>".into());
+            }
+            Ok(Some(r))
+        }
+        other => Err(format!("unknown command: {other}")),
+    }
+}
+
+fn run(args: RunArgs) -> Result<ExitCode, String> {
+    let (mut machine, handles) = default_machine(args.mem);
+
+    let image = if let Some(path) = &args.elf {
+        let data = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        load_elf64_aarch64(&mut machine.bus, &data).map_err(|e| e.to_string())?
+    } else {
+        let path = args.bin.as_ref().unwrap();
+        let data = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        load_flat(&mut machine.bus, &data, args.base).map_err(|e| e.to_string())?
+    };
+    machine.cpu.pc = image.entry;
+    // Default firmware-style stack near the top of RAM (guest code may switch).
+    machine.cpu.sp = memmap::RAM_BASE + args.mem.saturating_sub(0x1000);
+
+    if !args.quiet {
+        eprintln!(
+            "[emu] entry={:#x} segments={} ram={} bytes",
+            image.entry, image.segments, args.mem
+        );
+    }
+
+    // Run in chunks so UART output streams out live.
+    let mut total_steps = 0u64;
+    let mut report: Option<RunReport> = None;
+    let mut remaining = args.steps;
+    while remaining > 0 {
+        let chunk = remaining.min(50_000);
+        let r = machine.run(chunk);
+        total_steps += r.steps;
+        if !args.quiet {
+            let out = handles.take_uart_output();
+            if !out.is_empty() {
+                use std::io::Write;
+                let stdout = std::io::stdout();
+                let mut lock = stdout.lock();
+                let _ = lock.write_all(&out);
+                let _ = lock.flush();
+            }
+        }
+        match r.reason {
+            ExitReason::BudgetExhausted => {
+                remaining -= r.steps;
+                if r.steps == 0 {
+                    report = Some(r);
+                    break;
+                }
+            }
+            _ => {
+                report = Some(r);
+                break;
+            }
+        }
+    }
+    let report = report.unwrap_or(RunReport {
+        steps: total_steps,
+        reason: ExitReason::BudgetExhausted,
+    });
+
+    if args.quiet {
+        let out = handles.take_uart_output();
+        if !out.is_empty() {
+            use std::io::Write;
+            let _ = std::io::stdout().write_all(&out);
+        }
+    }
+
+    if !args.quiet {
+        eprintln!("[emu] stopped after {} instructions: {:?}", total_steps, report.reason);
+    }
+    Ok(match report.reason {
+        ExitReason::Device { code } => ExitCode::from((code & 0xff) as u8),
+        ExitReason::Halted => ExitCode::from(0),
+        ExitReason::Exception(e) => {
+            eprintln!("[emu] {e}");
+            ExitCode::from(2)
+        }
+        ExitReason::BudgetExhausted => ExitCode::from(3),
+    })
+}
+
+fn main() -> ExitCode {
+    match parse_args() {
+        Ok(None) => ExitCode::from(0),
+        Ok(Some(args)) => match run(args) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        },
+        Err(e) => {
+            eprintln!("error: {e}");
+            print_usage();
+            ExitCode::from(1)
+        }
+    }
+}

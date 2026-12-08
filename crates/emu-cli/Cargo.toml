@@ -1,0 +1,16 @@
+[package]
+name = "emu-cli"
+description = "emu — command line front end for the emulator"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "emu"
+path = "src/main.rs"
+
+[dependencies]
+emu-cpu = { path = "../emu-cpu" }
+emu-core = { path = "../emu-core" }
+emu-devices = { path = "../emu-devices" }
+emu-loader = { path = "../emu-loader" }
