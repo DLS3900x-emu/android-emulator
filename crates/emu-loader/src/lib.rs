@@ -3,7 +3,10 @@
 //! * [`load_flat`] — raw machine code at a fixed base address
 //! * [`load_elf64_aarch64`] — ELF64 little-endian AArch64 executables (ET_EXEC
 //!   and static-pie ET_DYN), `PT_LOAD` segments copied into RAM, `.bss` zeroed
+//! * [`dtb`] — flattened device tree builder for the virt machine
 #![forbid(unsafe_code)]
+
+pub mod dtb;
 
 use emu_core::SystemBus;
 

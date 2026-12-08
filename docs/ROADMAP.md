@@ -26,9 +26,16 @@ mini-assembler, end-to-end firmware tests (41 green).
 * Performance groundwork: decode caching, hot-block profiling → later
 
 ### M3 · Linux kernel boot
-* Boot upstream `Image` + DTB to a serial prompt
-* PSCI (CPU_ON/WFI), GIC + timer interrupts, SMP-ready device model
-* Kernel selftests smoke run
+* ✅ FP/SIMD scalar subset (load/store incl. pairs & Q, arith, fused madd,
+  compare/select, FP↔GP, conversions, FRINT, FMOV imm, FPSR flags)
+* ✅ PSCI 1.1 over HVC/SMC (VERSION, CPU_ON/OFF/SUSPEND, SYSTEM_OFF/RESET,
+  FEATURES); WFI fast-forwards the counter to the next timer deadline
+* ✅ FP/SIMD/ID system registers (FPCR/FPSR, ID_AA64PFR0/MVFR*/CTR/DCZID…),
+  CPACR_EL1 FP-access trap
+* ✅ FDT device-tree builder (cpus/memory/gic/timer/pl011/psci) +
+  `emu run --kernel Image --append "..."` boot mode (X0 = DTB)
+* ⬜ ADV-SIMD integer ops (NEON), GICv3 sysregs
+* ⬜ Boot upstream `Image` + DTB to a serial prompt; kernel selftests smoke run
 
 ### M4 · virtio devices
 * virtio-mmio transport, virtio-blk (rootfs), virtio-net (user-mode stack

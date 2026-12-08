@@ -16,8 +16,8 @@ workspace builds with a stock `rustc` and nothing else.
 |---|---|
 | M0 — workspace, build system, CI-ready test harness | ✅ done |
 | M1 — AArch64 interpreter core + devices + boot pipeline | ✅ done |
-| M2 — CPU completion: **stage-1 MMU**, exclusives + LSE atomics (CAS/SWP/LDADD, LDXP/STXP), translation faults | ✅ done (41 tests green) |
-| M3 — Linux kernel boot (FP/SIMD, GICv3, PSCI, DTB, virtio transport) | ⬜ next |
+| M2 — CPU completion: **stage-1 MMU**, exclusives + LSE atomics (CAS/SWP/LDADD, LDXP/STXP), translation faults | ✅ done |
+| M3 — Linux kernel boot (FP/SIMD, PSCI, WFI, DTB, `--kernel` mode) | 🔨 in progress (57 tests green) |
 | M4 — virtio devices (blk / net / input / sound) | ⬜ |
 | M5 — graphics stack (framebuffer → virtio-gpu → 3D) | ⬜ |
 | M6 — Android 13 userspace boot | ⬜ |
@@ -26,7 +26,7 @@ workspace builds with a stock `rustc` and nothing else.
 | M9 — player features (multi-instance, macros, media, sync) | ⬜ |
 | M10 — hypervisor backends (KVM/WHPX/HVF), JIT, production | ⬜ |
 
-## What works today (milestone 2)
+## What works today (milestones 0–3)
 
 * **AArch64 interpreter** — full integer instruction set: data processing
   (immediate / shifted & extended register / 2- & 3-source), bitfield, extract,
@@ -35,6 +35,16 @@ workspace builds with a stock `rustc` and nothing else.
   (B/BL/B.cond/CBZ/TBZ/BR/BLR/RET/ERET), system instructions (MRS/MSR,
   HINT/barriers, MSR-imm PSTATE ops, DC ZVA), exceptions (SVC/BRK/HLT with
   ESR/ELR/SPSR and VBAR vectoring).
+* **FP/SIMD (scalar subset)** — FP load/store (B/H/S/D/Q incl. pairs and
+  literals), FP arithmetic with fused multiply-add family, FP compare/select,
+  FP↔GP moves and conversions (integer trunc with saturation, half/single/
+  double converts with RNE), FRINT modes, FMOV imm, FPSR exception flags;
+  FPCR rounding honored via round-to-nearest; 32 × 128-bit V registers;
+  CPACR_EL1 access trap (EC 0x07). ADV-SIMD *integer* ops still decode as
+  unknown (coming next in M3).
+* **PSCI & idle** — `HVC`/`SMC` conduit with PSCI 1.1 (VERSION, CPU_OFF,
+  CPU_SUSPEND, SYSTEM_OFF, SYSTEM_RESET, FEATURES, …), WFI fast-forwards the
+  shared counter to the next enabled timer deadline.
 * **Stage-1 MMU (VMSAv8-64, 4 KiB granule)** — TTBR0/TTBR1 regimes, 1 GiB /
   2 MiB blocks and 4 KiB pages, AF/AP/UXN/PXN permission checks, TLB with
   invalidation on TTBR/TCR/SCTLR writes and TLBI ops, translation/access-flag/
@@ -48,18 +58,22 @@ workspace builds with a stock `rustc` and nothing else.
 * **Devices** — PL011 UART (console), GICv2 interrupt controller (priority
   acknowledge, level/edge), ARM generic timer (CNTP/CNTV + PPIs), test
   finisher (CI exit).
-* **Loaders** — ELF64 AArch64 (`PT_LOAD`, `.bss` zero-fill) and flat binaries.
-* **CLI** — `emu run --elf/--bin`, `emu info`, live UART streaming, exit codes.
+* **Loaders** — ELF64 AArch64 (`PT_LOAD`, `.bss` zero-fill), flat binaries,
+  and a **flattened-device-tree builder** describing the virt machine
+  (CPU / memory / GIC / timer / PL011 / PSCI).
+* **CLI** — `emu run --elf/--bin`, `emu run --kernel <Image>` (AArch64 Linux
+  Image header parsing, generated DTB delivered in X0, `--append` for the
+  kernel command line), `emu info`, live UART streaming, exit codes.
 * **Mini-assembler** — build guest firmware/payloads programmatically with
   labels (used by the test suite and future tooling).
 
 ## Quickstart
 
 ```console
-$ cargo test                     # 41 tests: unit + end-to-end firmware boots
+$ cargo test                     # 57 tests: unit + end-to-end firmware boots
 $ cargo build --release
 $ ./target/release/emu run --bin payload.bin --base 0x40000000
-$ ./target/release/emu run --elf kernel.elf --mem 512M --steps 100000
+$ ./target/release/emu run --kernel Image --mem 256M --append "console=ttyAMA0"
 $ ./target/release/emu info      # memory map & engine info
 ```
 

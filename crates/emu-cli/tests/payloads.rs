@@ -392,3 +392,101 @@ fn data_abort_on_unmapped_va() {
     // FAR_EL1 records the faulting virtual address.
     assert_eq!(machine.cpu.sysregs.read(sysreg::keys::FAR_EL1), 0x5000);
 }
+
+/// Boot contract used by `emu run --kernel`: the CPU enters with X0 pointing
+/// at a flattened device tree. This payload verifies the FDT magic the way a
+/// kernel would, printing "ok" or "bad".
+#[test]
+fn kernel_boot_contract_x0_dtb() {
+    use emu_loader::dtb;
+    let mem = 16 * 1024 * 1024u64;
+    let (mut machine, handles) = default_machine(mem);
+    // DTB at the middle of RAM, like the CLI kernel mode
+    let dtb_pa = emu_core::memmap::RAM_BASE + mem / 2;
+    let blob = dtb::build_virt_dtb(emu_core::memmap::RAM_BASE, mem, "console=ttyAMA0");
+    load_flat(&mut machine.bus, &blob, dtb_pa).unwrap();
+
+    let mut a = Asm::new();
+    uart_base(&mut a);
+    // w2 = first word of the DTB; FDT_MAGIC 0xd00dfeed (BE) loads as 0xedfe0dd0
+    a.ldr_w(2, 0, 0);
+    a.movz(3, 0x0dd0, 0).movk(3, 0xedfe, 16);
+    a.cmp_reg(2, 3);
+    a.b_cond(cond::NE, "bad");
+    // success: "ok\n"
+    a.movz(4, 'o' as u32, 0).strb(4, 9, 0);
+    a.movz(4, 'k' as u32, 0).strb(4, 9, 0);
+    a.movz(4, '\n' as u32, 0).strb(4, 9, 0);
+    a.b("exit");
+    a.label("bad");
+    a.movz(4, 'X' as u32, 0).strb(4, 9, 0);
+    a.movz(4, '\n' as u32, 0).strb(4, 9, 0);
+    a.label("exit");
+    finish_ok(&mut a);
+
+    let words = std::mem::take(&mut a).build().expect("assembly failed");
+    let bytes = words_to_bytes(&words);
+    let img = load_flat(&mut machine.bus, &bytes, emu_core::memmap::RAM_BASE).unwrap();
+    machine.cpu.pc = img.entry;
+    machine.cpu.set_gpr(0, dtb_pa); // <- the kernel boot contract
+    machine.cpu.sp = emu_core::memmap::RAM_BASE + mem - 0x1000;
+
+    let report = machine.run(10_000);
+    let out = handles.take_uart_output();
+    assert_eq!(report.reason, ExitReason::Device { code: 0 }, "UART: {out:?}");
+    assert_eq!(out, b"ok\n".to_vec(), "DTB magic handshake failed");
+}
+
+/// The full `--kernel` pipeline: Image header parsing, load at text_offset,
+/// DTB placement and X0 — exactly what the CLI does.
+#[test]
+fn kernel_image_header_and_dtb_handoff() {
+    use emu_loader::dtb;
+    // Build a synthetic Linux Image: 64-byte header, payload right after it.
+    // The file loads at RAM_BASE + text_offset and entry = load address, so
+    // word 0 must branch over the header (a real Image does exactly this).
+    let text_offset: u64 = 0x8_0000;
+    let mut image = vec![0u8; 0x40 + 64 * 4];
+    image[0x08..0x10].copy_from_slice(&text_offset.to_le_bytes());
+    let size: u64 = (0x40 + 64 * 4) as u64;
+    image[0x10..0x18].copy_from_slice(&size.to_le_bytes());
+    image[0x38..0x3c].copy_from_slice(b"ARM\x64");
+    // b to offset 0x40: 16 words ahead
+    image[0x00..0x04].copy_from_slice(&0x1400_0010u32.to_le_bytes());
+
+    // Payload: same DTB check as above (x0 = DTB on entry).
+    let mut a = Asm::new();
+    uart_base(&mut a);
+    a.ldr_w(2, 0, 0);
+    a.movz(3, 0x0dd0, 0).movk(3, 0xedfe, 16);
+    a.cmp_reg(2, 3);
+    a.b_cond(cond::NE, "bad");
+    a.movz(4, 'K' as u32, 0).strb(4, 9, 0);
+    a.b("exit");
+    a.label("bad");
+    a.movz(4, 'X' as u32, 0).strb(4, 9, 0);
+    a.label("exit");
+    finish_ok(&mut a);
+    let words = std::mem::take(&mut a).build().expect("assembly failed");
+    image[0x40..0x40 + words.len() * 4].copy_from_slice(&words_to_bytes(&words));
+
+    // Run the CLI-equivalent boot sequence.
+    let mem = 32 * 1024 * 1024u64;
+    let (mut machine, handles) = default_machine(mem);
+    let load = emu_core::memmap::RAM_BASE + text_offset;
+    let img = load_flat(&mut machine.bus, &image, load).unwrap();
+    let dtb_pa = emu_core::memmap::RAM_BASE + mem / 2;
+    let blob = dtb::build_virt_dtb(emu_core::memmap::RAM_BASE, mem, "console=ttyAMA0");
+    load_flat(&mut machine.bus, &blob, dtb_pa).unwrap();
+    machine.cpu.set_gpr(0, dtb_pa);
+    machine.cpu.set_gpr(1, 0);
+    machine.cpu.set_gpr(2, 0);
+    machine.cpu.set_gpr(3, 0);
+    machine.cpu.pc = img.entry;
+    machine.cpu.sp = emu_core::memmap::RAM_BASE + mem - 0x1000;
+
+    let report = machine.run(10_000);
+    let out = handles.take_uart_output();
+    assert_eq!(report.reason, ExitReason::Device { code: 0 }, "UART: {out:?}");
+    assert_eq!(out, b"K".to_vec(), "kernel-mode handshake failed");
+}

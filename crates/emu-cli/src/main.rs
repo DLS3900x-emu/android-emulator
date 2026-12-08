@@ -17,6 +17,8 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 struct RunArgs {
     elf: Option<String>,
     bin: Option<String>,
+    kernel: Option<String>,
+    append: Option<String>,
     base: u64,
     mem: u64,
     steps: u64,
@@ -30,11 +32,14 @@ fn print_usage() {
 USAGE:
     emu run --elf <file> [--mem <size>] [--steps <n>] [--quiet]
     emu run --bin <file> [--base <addr>] [--mem <size>] [--steps <n>] [--quiet]
+    emu run --kernel <Image> [--append \"cmdline\"] [--mem <size>] [--steps <n>]
     emu info
 
 OPTIONS:
     --elf <file>     Load an ELF64 AArch64 executable
     --bin <file>     Load a flat binary at --base
+    --kernel <Image> Boot an AArch64 Linux Image; X0 = generated device tree
+    --append <str>   Kernel command line (bootargs)
     --base <addr>    Flat binary load address (default 0x{:x})
     --mem <size>     RAM size, e.g. 64M, 512K, 1G (default 256M)
     --steps <n>      Maximum instructions to execute (default unlimited)
@@ -89,6 +94,8 @@ fn parse_args() -> Result<Option<RunArgs>, String> {
             let mut r = RunArgs {
                 elf: None,
                 bin: None,
+                kernel: None,
+                append: None,
                 base: memmap::RAM_BASE,
                 mem: 256 * 1024 * 1024,
                 steps: u64::MAX,
@@ -104,6 +111,14 @@ fn parse_args() -> Result<Option<RunArgs>, String> {
                     "--bin" => {
                         i += 1;
                         r.bin = Some(args.get(i).ok_or("--bin needs a value")?.clone());
+                    }
+                    "--kernel" => {
+                        i += 1;
+                        r.kernel = Some(args.get(i).ok_or("--kernel needs a value")?.clone());
+                    }
+                    "--append" => {
+                        i += 1;
+                        r.append = Some(args.get(i).ok_or("--append needs a value")?.clone());
                     }
                     "--base" => {
                         i += 1;
@@ -125,8 +140,8 @@ fn parse_args() -> Result<Option<RunArgs>, String> {
                 }
                 i += 1;
             }
-            if r.elf.is_none() && r.bin.is_none() {
-                return Err("run needs --elf <file> or --bin <file>".into());
+            if r.elf.is_none() && r.bin.is_none() && r.kernel.is_none() {
+                return Err("run needs --elf <file>, --bin <file> or --kernel <Image>".into());
             }
             Ok(Some(r))
         }
@@ -140,6 +155,39 @@ fn run(args: RunArgs) -> Result<ExitCode, String> {
     let image = if let Some(path) = &args.elf {
         let data = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
         load_elf64_aarch64(&mut machine.bus, &data).map_err(|e| e.to_string())?
+    } else if let Some(path) = &args.kernel {
+        // AArch64 Linux Image: header with magic "ARM\x64" at 0x38 and the
+        // load offset at 0x08. The kernel expects X0 = DTB physical address.
+        let data = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+        let text_offset = if data.len() >= 0x40 && &data[0x38..0x3c] == b"ARM\x64" {
+            u64::from_le_bytes(data[0x08..0x10].try_into().unwrap())
+        } else {
+            0x8_0000 // headerless Image: the conventional offset
+        };
+        let load = memmap::RAM_BASE as u64 + text_offset;
+        let img = load_flat(&mut machine.bus, &data, load).map_err(|e| e.to_string())?;
+
+        let bootargs = args.append.clone().unwrap_or_else(|| {
+            "console=ttyAMA0 earlycon=pl011,0x9000000,115200n8".to_string()
+        });
+        let dtb = emu_loader::dtb::build_virt_dtb(memmap::RAM_BASE as u64, args.mem, &bootargs);
+        let dtb_pa = memmap::RAM_BASE as u64 + args.mem / 2;
+        load_flat(&mut machine.bus, &dtb, dtb_pa).map_err(|e| e.to_string())?;
+
+        machine.cpu.set_gpr(0, dtb_pa);
+        machine.cpu.set_gpr(1, 0);
+        machine.cpu.set_gpr(2, 0);
+        machine.cpu.set_gpr(3, 0);
+        if !args.quiet {
+            eprintln!(
+                "[emu] kernel Image at {:#x} (text_offset {:#x}), DTB at {:#x} ({} bytes)",
+                img.entry,
+                text_offset,
+                dtb_pa,
+                dtb.len()
+            );
+        }
+        img
     } else {
         let path = args.bin.as_ref().unwrap();
         let data = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;

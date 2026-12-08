@@ -18,6 +18,7 @@
 pub mod asm;
 pub mod bus;
 pub mod exec;
+pub mod fp;
 pub mod mmu;
 pub mod sysreg;
 
@@ -39,8 +40,10 @@ pub mod pstate {
 /// ESR_ELx exception class values used by the interpreter.
 pub mod ec {
     pub const UNKNOWN: u16 = 0x00;
+    pub const FP_ACCESS_TRAP: u16 = 0x07;
     pub const SVC_A64: u16 = 0x15;
     pub const HVC_A64: u16 = 0x16;
+    pub const SMC_A64: u16 = 0x17;
     pub const SYSREG_TRAP: u16 = 0x18;
     pub const INSN_ABORT_SAME_EL: u16 = 0x21;
     pub const PC_ALIGN: u16 = 0x22;
@@ -114,6 +117,12 @@ pub struct Cpu {
     pub sysregs: SysRegs,
     /// Stage-1 address translation (MMU).
     pub mmu: mmu::Mmu,
+    /// SIMD&FP registers V0-V31 (raw 128-bit values).
+    pub fpr: [u128; 32],
+    /// Floating-point control register.
+    pub fpcr: u64,
+    /// Floating-point status register (cumulative exception flags).
+    pub fpsr: u64,
     /// Exclusive monitor: address of the open exclusive access, if any.
     pub exclusive: Option<u64>,
     /// Instructions retired by this CPU.
@@ -132,6 +141,9 @@ impl Cpu {
             sp_el: [0; 4],
             sysregs,
             mmu: mmu::Mmu::new(),
+            fpr: [0; 32],
+            fpcr: 0,
+            fpsr: 0,
             exclusive: None,
             steps: 0,
         }
@@ -344,6 +356,51 @@ impl Cpu {
             (ec::DATA_ABORT_SAME_EL, ((f.write as u32) << 6) | f.fsc as u32)
         };
         self.raise_sync(class, iss, elr)
+    }
+
+    // ---- SIMD & FP state -------------------------------------------------
+
+    /// Raw 128-bit SIMD&FP register.
+    pub fn vreg(&self, idx: u32) -> u128 {
+        self.fpr[idx as usize & 31]
+    }
+
+    /// Scalar writes to V registers zero the upper bits (AArch64 behaviour).
+    pub fn set_vreg(&mut self, idx: u32, v: u128) {
+        self.fpr[idx as usize & 31] = v;
+    }
+
+    /// Double precision view of Vd (low 64 bits).
+    pub fn freg64(&self, idx: u32) -> f64 {
+        f64::from_bits(self.vreg(idx) as u64)
+    }
+
+    pub fn set_freg64(&mut self, idx: u32, v: f64) {
+        self.set_vreg(idx, v.to_bits() as u128);
+    }
+
+    /// Single precision view of Vd (low 32 bits).
+    pub fn freg32(&self, idx: u32) -> f32 {
+        f32::from_bits(self.vreg(idx) as u32)
+    }
+
+    pub fn set_freg32(&mut self, idx: u32, v: f32) {
+        self.set_vreg(idx, v.to_bits() as u128);
+    }
+
+    /// Is FP/SIMD access allowed at the current EL? (CPACR_EL1.FPEN)
+    pub fn fp_allowed(&mut self) -> bool {
+        let fpen = (self.sysregs.read(sysreg::keys::CPACR_EL1) >> 20) & 3;
+        match fpen {
+            0b11 => true,
+            0b01 => self.el == 1,
+            _ => false,
+        }
+    }
+
+    /// Raise the FP/SIMD access trap (EC 0x07).
+    pub fn fp_trap(&mut self, elr: u64) -> StepResult {
+        self.raise_sync(ec::FP_ACCESS_TRAP, 0, elr)
     }
 }
 

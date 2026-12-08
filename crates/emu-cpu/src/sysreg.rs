@@ -27,9 +27,34 @@ pub mod keys {
     pub const ID_AA64DFR1_EL1: SysRegKey = (3, 0, 0, 5, 1);
     pub const ID_AA64ISAR0_EL1: SysRegKey = (3, 0, 0, 6, 0);
     pub const ID_AA64ISAR1_EL1: SysRegKey = (3, 0, 0, 6, 1);
+    pub const ID_AA64ISAR2_EL1: SysRegKey = (3, 0, 0, 6, 2);
     pub const ID_AA64MMFR0_EL1: SysRegKey = (3, 0, 0, 7, 0);
     pub const ID_AA64MMFR1_EL1: SysRegKey = (3, 0, 0, 7, 1);
     pub const ID_AA64MMFR2_EL1: SysRegKey = (3, 0, 0, 7, 2);
+    pub const ID_AA64ZFR0_EL1: SysRegKey = (3, 0, 0, 4, 4);
+    pub const ID_AA64SMFR0_EL1: SysRegKey = (3, 0, 0, 4, 6);
+
+    /// 32-bit ID registers (read by the kernel's cpufeature setup).
+    pub const ID_PFR0_EL1: SysRegKey = (3, 0, 0, 1, 0);
+    pub const ID_PFR1_EL1: SysRegKey = (3, 0, 0, 1, 1);
+    pub const ID_DFR0_EL1: SysRegKey = (3, 0, 0, 1, 2);
+    pub const ID_MMFR0_EL1: SysRegKey = (3, 0, 0, 1, 4);
+    pub const ID_MMFR1_EL1: SysRegKey = (3, 0, 0, 1, 5);
+    pub const ID_MMFR2_EL1: SysRegKey = (3, 0, 0, 1, 6);
+    pub const ID_MMFR3_EL1: SysRegKey = (3, 0, 0, 1, 7);
+    pub const ID_ISAR0_EL1: SysRegKey = (3, 0, 0, 2, 0);
+    pub const ID_ISAR1_EL1: SysRegKey = (3, 0, 0, 2, 1);
+    pub const ID_ISAR2_EL1: SysRegKey = (3, 0, 0, 2, 2);
+    pub const ID_ISAR3_EL1: SysRegKey = (3, 0, 0, 2, 3);
+    pub const ID_ISAR4_EL1: SysRegKey = (3, 0, 0, 2, 4);
+    pub const ID_ISAR5_EL1: SysRegKey = (3, 0, 0, 2, 5);
+    pub const MVFR0_EL1: SysRegKey = (3, 0, 0, 3, 0);
+    pub const MVFR1_EL1: SysRegKey = (3, 0, 0, 3, 1);
+    pub const MVFR2_EL1: SysRegKey = (3, 0, 0, 3, 2);
+
+    /// FP status/control — live in the CPU (executor-managed), not this map.
+    pub const FPCR: SysRegKey = (3, 3, 4, 4, 0);
+    pub const FPSR: SysRegKey = (3, 3, 4, 4, 1);
 
     pub const CTR_EL0: SysRegKey = (3, 3, 0, 0, 1);
     pub const DCZID_EL0: SysRegKey = (3, 3, 0, 0, 7);
@@ -87,6 +112,21 @@ pub const DCZID_EL0_VALUE: u64 = 0x4;
 /// Virtual counter frequency: 1 GHz nominal.
 pub const CNTFRQ_EL0_VALUE: u64 = 1_000_000_000;
 
+/// ID_AA64PFR0_EL1: EL0/EL1 present, FP + AdvSIMD implemented (FP=0b0001,
+/// AdvSIMD=0b0001), no GIC CPU interface (GICv2 via the DT instead).
+pub const ID_AA64PFR0_EL1_VALUE: u64 = 0x0000_0000_0011_0011;
+/// ID_AA64MMFR0_EL1: PARange = 0b0001 (36-bit physical), 4 KiB granule.
+pub const ID_AA64MMFR0_EL1_VALUE: u64 = 0x0000_0000_0000_0001;
+/// ID_AA64DFR0_EL1: DebugVer = 0b0110 (v8.0 self-hosted debug).
+pub const ID_AA64DFR0_EL1_VALUE: u64 = 0x0000_0000_0000_0006;
+/// MVFR0/1/2: A57-style FP/SIMD feature registers.
+pub const MVFR0_EL1_VALUE: u64 = 0x0000_0000_1011_0222;
+pub const MVFR1_EL1_VALUE: u64 = 0x0000_0000_1111_1111;
+pub const MVFR2_EL1_VALUE: u64 = 0x0000_0000_0000_0040;
+/// ID_PFR0_EL1: ARM/Thumb states modelled minimally.
+pub const ID_PFR0_EL1_VALUE: u64 = 0x0000_0000_0000_0011;
+pub const ID_PFR1_EL1_VALUE: u64 = 0x0000_0000_0000_0001;
+
 /// State of the EL1 physical generic timer, shared with the timer device.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TimerRegs {
@@ -133,6 +173,14 @@ impl SysRegs {
             CTR_EL0 => CTR_EL0_VALUE,
             DCZID_EL0 => DCZID_EL0_VALUE,
             CNTFRQ_EL0 => CNTFRQ_EL0_VALUE,
+            ID_AA64PFR0_EL1 => ID_AA64PFR0_EL1_VALUE,
+            ID_AA64MMFR0_EL1 => ID_AA64MMFR0_EL1_VALUE,
+            ID_AA64DFR0_EL1 => ID_AA64DFR0_EL1_VALUE,
+            MVFR0_EL1 => MVFR0_EL1_VALUE,
+            MVFR1_EL1 => MVFR1_EL1_VALUE,
+            MVFR2_EL1 => MVFR2_EL1_VALUE,
+            ID_PFR0_EL1 => ID_PFR0_EL1_VALUE,
+            ID_PFR1_EL1 => ID_PFR1_EL1_VALUE,
             CNTPCT_EL0 | CNTVCT_EL0 => self.counter.load(Ordering::Relaxed),
             CNTP_CTL_EL0 => self.timer.lock().unwrap().ctl & 0x7,
             CNTP_CVAL_EL0 => self.timer.lock().unwrap().cval,
@@ -158,8 +206,12 @@ impl SysRegs {
         match key {
             MIDR_EL1 | MPIDR_EL1 | REVIDR_EL1 | CTR_EL0 | DCZID_EL0 | CNTFRQ_EL0
             | CNTPCT_EL0 | CNTVCT_EL0 | ID_AA64PFR0_EL1 | ID_AA64PFR1_EL1 | ID_AA64DFR0_EL1
-            | ID_AA64DFR1_EL1 | ID_AA64ISAR0_EL1 | ID_AA64ISAR1_EL1 | ID_AA64MMFR0_EL1
-            | ID_AA64MMFR1_EL1 | ID_AA64MMFR2_EL1 | TPIDRRO_EL0 | CCSIDR_EL1 => {
+            | ID_AA64DFR1_EL1 | ID_AA64ISAR0_EL1 | ID_AA64ISAR1_EL1 | ID_AA64ISAR2_EL1
+            | ID_AA64MMFR0_EL1 | ID_AA64MMFR1_EL1 | ID_AA64MMFR2_EL1 | ID_AA64ZFR0_EL1
+            | ID_AA64SMFR0_EL1 | ID_PFR0_EL1 | ID_PFR1_EL1 | ID_DFR0_EL1 | ID_MMFR0_EL1
+            | ID_MMFR1_EL1 | ID_MMFR2_EL1 | ID_MMFR3_EL1 | ID_ISAR0_EL1 | ID_ISAR1_EL1
+            | ID_ISAR2_EL1 | ID_ISAR3_EL1 | ID_ISAR4_EL1 | ID_ISAR5_EL1 | MVFR0_EL1
+            | MVFR1_EL1 | MVFR2_EL1 | TPIDRRO_EL0 | CCSIDR_EL1 => {
                 // Read-only: ignore writes.
             }
             CNTP_CTL_EL0 => self.timer.lock().unwrap().ctl = val & 0x7,
