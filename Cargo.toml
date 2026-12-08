@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/emu-input",
     "crates/emu-cpu",
     "crates/emu-core",
     "crates/emu-devices",
