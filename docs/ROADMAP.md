@@ -34,7 +34,12 @@ mini-assembler, end-to-end firmware tests (41 green).
   CPACR_EL1 FP-access trap
 * ✅ FDT device-tree builder (cpus/memory/gic/timer/pl011/psci) +
   `emu run --kernel Image --append "..."` boot mode (X0 = DTB)
-* ⬜ ADV-SIMD integer ops (NEON), GICv3 sysregs
+* ✅ ADV-SIMD integer ops (NEON): shift-immediate, across-lanes, permute
+  (UZP/TRN/ZIP), TBL/TBX/EXT, three-different (long/wide/narrow/PMULL),
+  by-indexed-element (vector + scalar), FP16 two-reg/misc + pairwise
+* ✅ GICv3: ICC_* CPU-interface system registers (verified encodings),
+  GICR redistributor + GICD v3 MMIO, IRQ exception delivery to VBAR + 0x280,
+  SGI generation via ICC_SGI1R_EL1
 * ⬜ Boot upstream `Image` + DTB to a serial prompt; kernel selftests smoke run
 
 ### M4 · virtio devices

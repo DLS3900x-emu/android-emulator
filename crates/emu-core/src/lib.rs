@@ -38,6 +38,9 @@ pub mod memmap {
     /// GICv2 CPU interface.
     pub const GICC_BASE: u64 = 0x0801_0000;
     pub const GICC_SIZE: u64 = 0x2_0000;
+    /// GICv3 redistributor (GICR): control + SGI/PPI frames (one CPU).
+    pub const GICR_BASE: u64 = 0x0801_0000;
+    pub const GICR_SIZE: u64 = 0x2_0000;
 
     /// Test finisher: a 32-bit write here ends the VM with that exit code.
     pub const FINISHER_BASE: u64 = 0x0010_0000;

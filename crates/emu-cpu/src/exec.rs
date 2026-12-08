@@ -1380,8 +1380,11 @@ fn exec_system(cpu: &mut Cpu, bus: &mut dyn Bus, insn: u32, _insn_addr: u64) -> 
                 4 => {
                     // MSR (immediate) — PSTATE fields
                     if rt == 0x1F {
-                        match op1 {
-                            0b000 => {
+                        // PSTATE writes are selected by (op1, op2):
+                        //   (000, 011) SPSel, (011, 110) DAIFSet,
+                        //   (011, 111) DAIFClr — (000, 100/101) PAN/UAO: NOP.
+                        match (op1, op2) {
+                            (0b000, 0b011) => {
                                 // SPSel: bit 0 of imm4 selects SP_ELx vs SP_EL0
                                 let spsel = crm & 1;
                                 let el = cpu.el as usize;
@@ -1393,17 +1396,17 @@ fn exec_system(cpu: &mut Cpu, bus: &mut dyn Bus, insn: u32, _insn_addr: u64) -> 
                                     cpu.sp = cpu.sp_el[el];
                                 }
                             }
-                            0b011 => {
+                            (0b011, 0b110) => {
                                 // DAIFSet
                                 let mask = ((crm & 0xF) as u64) << 6;
                                 cpu.pstate |= mask;
                             }
-                            0b111 => {
+                            (0b011, 0b111) => {
                                 // DAIFClr
                                 let mask = ((crm & 0xF) as u64) << 6;
                                 cpu.pstate &= !mask;
                             }
-                            _ => {} // PAN / UAO: not modelled
+                            _ => {}
                         }
                     }
                 }

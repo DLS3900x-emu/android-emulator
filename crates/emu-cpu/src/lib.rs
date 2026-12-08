@@ -280,8 +280,38 @@ impl Cpu {
         StepResult::Continue
     }
 
+    /// Take a pending IRQ exception (asynchronous): ELR = next instruction,
+    /// no ESR update, PSTATE.{D,A,I} set, PC redirected to VBAR + 0x280.
+    ///
+    /// Only taken when VBAR_EL1 is installed; otherwise the interrupt stays
+    /// pending (bare-metal tests can observe it via the GIC state).
+    pub fn raise_irq(&mut self) {
+        let vbar = self.sysregs.vbar_el1();
+        if vbar == 0 {
+            return;
+        }
+        let elr = self.pc;
+        let old_el = self.el;
+        let key_elr = sysreg::keys::ELR_EL1;
+        let key_spsr = sysreg::keys::SPSR_EL1;
+        self.sysregs.write(key_elr, elr);
+        let spsr = (self.pstate & 0xffff_ffff) | ((old_el as u64) << 2) | 1; // SPSel = 1
+        self.sysregs.write(key_spsr, spsr);
+        self.el = 1;
+        self.pstate |= pstate::D | pstate::A | pstate::I;
+        // Vector offsets (AArch64, VBAR + offset):
+        //   0x280: IRQ, current EL with SPx
+        //   0x480: IRQ, lower EL using AArch64
+        let offset: u64 = if old_el == 0 { 0x480 } else { 0x280 };
+        self.pc = vbar.wrapping_add(offset);
+    }
+
     /// Fetch, decode and execute one instruction.
     pub fn step(&mut self, bus: &mut dyn Bus) -> StepResult {
+        // Asynchronous IRQ delivery, checked before each instruction.
+        if self.pstate & pstate::I == 0 && self.sysregs.gic.lock().unwrap().irq_signal() {
+            self.raise_irq();
+        }
         let insn_addr = self.pc;
         if insn_addr & 0x3 != 0 {
             return self.raise_sync(ec::PC_ALIGN, 0, insn_addr);

@@ -66,7 +66,7 @@ translation (4 KiB granule, blocks + pages, TLB, fault syndromes).
 | base | size | device |
 |---|---|---|
 | `0x0010_0000` | 4 KiB | test finisher (32-bit write = VM exit code) |
-| `0x0800_0000` | 128 KiB | GICv2 distributor (`+0x00000`) + CPU interface (`+0x10000`) |
+| `0x0800_0000` | 192 KiB | GICv3 distributor (`+0x00000`) + redistributor (`+0x10000`: control + SGI frames) |
 | `0x0900_0000` | 4 KiB | PL011 UART0 (console), SPI 33 |
 | `0x0901_0000` | 4 KiB | generic timer register view (PPI 30 / 27) |
 | `0x4000_0000` | `--mem` | RAM |

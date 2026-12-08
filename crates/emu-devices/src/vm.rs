@@ -2,12 +2,12 @@
 //! using the memory map in `emu_core::memmap`.
 
 use crate::finisher::TestFinisher;
-use crate::gic::GicV2;
+use crate::gic::GicV3;
 use crate::irq::IrqLines;
 use crate::timer::GenericTimer;
 use crate::uart::{UartIn, UartOut, UartPl011};
 use emu_core::{memmap, Machine, SharedExit, SystemBus};
-use emu_cpu::sysreg::{SharedCounter, SharedTimer, TimerRegs};
+use emu_cpu::sysreg::{GicRegs, SharedCounter, SharedGic, SharedTimer, TimerRegs};
 use emu_cpu::{Cpu, SysRegs};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -54,7 +54,7 @@ impl VmHandles {
     }
 }
 
-/// Build the default machine: CPU + RAM + PL011 + GICv2 + generic timer +
+/// Build the default machine: CPU + RAM + PL011 + GICv3 + generic timer +
 /// test finisher. Returns the machine and the host-side handles.
 pub fn default_machine(mem_bytes: u64) -> (Machine, VmHandles) {
     let counter: SharedCounter = Arc::new(AtomicU64::new(0));
@@ -65,7 +65,9 @@ pub fn default_machine(mem_bytes: u64) -> (Machine, VmHandles) {
     let uart_out: UartOut = Arc::new(Mutex::new(Vec::new()));
     let uart_in: UartIn = Arc::new(Mutex::new(VecDeque::new()));
 
-    let sysregs = SysRegs::new(counter.clone(), timer.clone());
+    let gic_core: SharedGic = Arc::new(Mutex::new(GicRegs::default()));
+    let mut sysregs = SysRegs::new(counter.clone(), timer.clone());
+    sysregs.attach_gic(gic_core.clone());
     let cpu = Cpu::new(sysregs);
 
     let mut bus = SystemBus::new();
@@ -77,8 +79,8 @@ pub fn default_machine(mem_bytes: u64) -> (Machine, VmHandles) {
     );
     bus.add_device(
         memmap::GICD_BASE,
-        memmap::GICD_SIZE + memmap::GICC_SIZE,
-        Box::new(GicV2::new(irqs.clone())),
+        memmap::GICD_SIZE + memmap::GICR_SIZE,
+        Box::new(GicV3::new(irqs.clone(), gic_core.clone())),
     );
     bus.add_device(
         memmap::UART0_BASE,

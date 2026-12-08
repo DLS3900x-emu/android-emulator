@@ -3,7 +3,7 @@
 //! Produces the blob a Linux kernel expects in X0 at entry: header,
 //! (empty) memory-reservation block, structure block and strings block,
 //! describing our fixed machine: RAM, one Cortex-A57-class CPU, the ARMv8
-//! generic timer, a GICv2 interrupt controller, a PL011 UART and PSCI
+//! generic timer, a GICv3 interrupt controller, a PL011 UART and PSCI
 //! over HVC.
 //!
 //! Reference: Devicetree Specification v0.4, chapter 5 (flattened format).
@@ -146,15 +146,18 @@ pub fn build_virt_dtb(ram_base: u64, ram_size: u64, bootargs: &str) -> Vec<u8> {
     w.end_node();
 
     w.begin_node("intc");
-    w.prop_str("compatible", "arm,cortex-a15-gic");
+    w.prop_str("compatible", "arm,gic-v3");
     w.prop_u32("#interrupt-cells", 3);
     w.prop_empty("interrupt-controller");
-    // GICD + GICC register windows
+    w.prop_u32("#address-cells", 2);
+    w.prop_u32("#size-cells", 2);
+    w.prop_empty("ranges");
+    // GICD (64K) + GICR redistributor region (control + SGI frames, 128K)
     let mut regs = Vec::new();
     regs.extend_from_slice(&0x0800_0000u64.to_be_bytes());
     regs.extend_from_slice(&0x1_0000u64.to_be_bytes());
     regs.extend_from_slice(&0x0801_0000u64.to_be_bytes());
-    regs.extend_from_slice(&0x1_0000u64.to_be_bytes());
+    regs.extend_from_slice(&0x2_0000u64.to_be_bytes());
     w.prop("reg", &regs);
     w.prop_u32("phandle", 1);
     w.end_node();
