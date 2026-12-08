@@ -20,6 +20,7 @@ pub mod bus;
 pub mod exec;
 pub mod fp;
 pub mod mmu;
+pub mod simd;
 pub mod sysreg;
 
 pub use bus::{Bus, BusError, MemSize};

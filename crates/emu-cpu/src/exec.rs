@@ -216,13 +216,20 @@ pub fn execute(cpu: &mut Cpu, bus: &mut dyn Bus, insn: u32, insn_addr: u64) -> S
     match group {
         0b0100 => exec_load_store_pair_exclusive(cpu, bus, insn, insn_addr),
         0b0101 => exec_dp_shifted_extended(cpu, insn),
-        // SIMD&FP load/store pair — all V-register access is FP-gated.
+        // SIMD&FP load/store pair + structure (LD1–4/ST1–4) — FP-gated.
         0b0110 => {
             if !cpu.fp_allowed() {
                 return cpu.fp_trap(insn_addr);
             }
-            exec_fp_pair_ldst(cpu, bus, insn, insn_addr)
+            if (insn >> 29) & 1 == 1 {
+                exec_fp_pair_ldst(cpu, bus, insn, insn_addr)
+            } else {
+                crate::simd::exec_ldst_struct(cpu, bus, insn, insn_addr)
+            }
         }
+        // Advanced SIMD data processing (vector): three-same, two-reg misc,
+        // modified immediate, copy/dup/ins. FP-gated inside.
+        0b0111 => crate::simd::exec_vec_dp(cpu, insn, insn_addr),
         0b1000 => exec_dp_imm_basic(cpu, insn, insn_addr),
         0b1001 => exec_dp_imm_logic(cpu, insn),
         // NB: B/BL immediates overlap the group bits (bit 25 of imm26), so
@@ -241,7 +248,13 @@ pub fn execute(cpu: &mut Cpu, bus: &mut dyn Bus, insn: u32, insn_addr: u64) -> S
             if !cpu.fp_allowed() {
                 return cpu.fp_trap(insn_addr);
             }
-            exec_fp_dp(cpu, insn, insn_addr)
+            // bit 30 set = scalar Advanced SIMD (int + FP three-same etc.),
+            // otherwise scalar FP data processing.
+            if (insn >> 30) & 1 == 1 {
+                crate::simd::exec_scalar_dp(cpu, insn, insn_addr)
+            } else {
+                exec_fp_dp(cpu, insn, insn_addr)
+            }
         }
         _ => unknown(cpu, insn, insn_addr),
     }
@@ -2147,7 +2160,7 @@ fn exec_fp_dp(cpu: &mut Cpu, insn: u32, insn_addr: u64) -> StepResult {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::bus::Bus;
     use crate::sysreg::{SharedCounter, SharedTimer, TimerRegs};
@@ -2155,7 +2168,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::sync::{Arc, Mutex};
 
-    pub(super) fn cpu_bus(prog: &[u32], mem: &[(u64, u64)]) -> (Cpu, TestBus) {
+    pub(crate) fn cpu_bus(prog: &[u32], mem: &[(u64, u64)]) -> (Cpu, TestBus) {
         let counter: SharedCounter = Arc::new(AtomicU64::new(0));
         let timer: SharedTimer = Arc::new(Mutex::new(TimerRegs::default()));
         let mut cpu = Cpu::new(SysRegs::new(counter, timer));
