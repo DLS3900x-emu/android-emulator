@@ -330,8 +330,9 @@ function render() {
 let hitAreas = null;
 
 function keyLabel(c) {
-  if (c.keys) return c.keys.join(' + ');
-  return c.key || '?';
+  const fmt = (k) => String(k).split('+').join(' + ');
+  if (c.keys) return c.keys.map(fmt).join('  ·  ');
+  return fmt(c.key || '?');
 }
 
 // ---------- input forwarding ----------
@@ -452,12 +453,23 @@ const keyName = (e) => {
   if (k.length === 1) return k.toUpperCase();
   return k;
 };
+// "Ctrl + 8"-style combo name for binding capture
+const comboName = (e) => {
+  const base = keyName(e);
+  if (['Ctrl', 'Alt', 'Shift', 'Meta'].includes(base)) return base;
+  let n = '';
+  if (e.ctrlKey) n += 'Ctrl+';
+  if (e.altKey) n += 'Alt+';
+  if (e.shiftKey) n += 'Shift+';
+  if (e.metaKey) n += 'Meta+';
+  return n + base;
+};
 window.addEventListener('keydown', (e) => {
   const t = document.activeElement;
   if (t && ['INPUT', 'SELECT', 'TEXTAREA'].includes(t.tagName)) return;
   if (capturing && selected != null) {
     e.preventDefault();
-    const name = keyName(e);
+    const name = comboName(e);
     const c = state.scheme.controls[selected];
     if (c.keys) c.keys[0] = name; else c.key = name;
     capturing = false;

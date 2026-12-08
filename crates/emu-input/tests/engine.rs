@@ -273,3 +273,35 @@ fn scheme_json_roundtrip() {
         assert_eq!(s, back, "scheme {} roundtrip", s.name);
     }
 }
+
+#[test]
+fn combo_binding_ctrl_digit() {
+    // BlueStacks binds modifier combos like "Ctrl + 8"
+    let scheme = Scheme {
+        controls: vec![
+            Control::Tap {
+                key: "Ctrl+8".into(),
+                x: 0.3,
+                y: 0.3,
+            },
+            Control::Tap {
+                key: "8".into(),
+                x: 0.9,
+                y: 0.9,
+            },
+        ],
+        ..Scheme::default()
+    };
+    let mut e = KeymapEngine::new(scheme);
+    // bare 8 -> the bare binding
+    let out = e.handle(&HostEvent::Key { key: "8".into(), down: true }, 0);
+    assert_eq!(out[0], TouchEvent::Down { id: 1, x: 0.9, y: 0.9 });
+    // hold Ctrl, press 8 -> the combo binding
+    e.handle(&HostEvent::Key { key: "Ctrl".into(), down: true }, 0);
+    let out = e.handle(&HostEvent::Key { key: "8".into(), down: true }, 0);
+    assert_eq!(out[0], TouchEvent::Down { id: 2, x: 0.3, y: 0.3 });
+    // releases resolve through the same combo while Ctrl is held
+    let out = e.handle(&HostEvent::Key { key: "8".into(), down: false }, 0);
+    assert!(out.is_empty());
+    e.handle(&HostEvent::Key { key: "Ctrl".into(), down: false }, 0);
+}

@@ -243,7 +243,22 @@ impl KeymapEngine {
     fn on_key(&mut self, key: &str, down: bool, now_ms: u64) -> Vec<TouchEvent> {
         self.pressed.insert(key.to_string(), down);
         let mut out = Vec::new();
-        let idxs = self.bindings.get(key).cloned().unwrap_or_default();
+        // BlueStacks combo bindings ("Ctrl + 8"): a modifier held alongside
+        // the key resolves to the combo binding first.
+        let mut idxs: Vec<usize> = Vec::new();
+        if !matches!(key, "Ctrl" | "Alt" | "Shift" | "Meta") {
+            for m in ["Ctrl", "Alt", "Shift", "Meta"] {
+                if self.pressed.get(m).copied().unwrap_or(false) {
+                    if let Some(v) = self.bindings.get(&format!("{m}+{key}")) {
+                        idxs = v.clone();
+                        break;
+                    }
+                }
+            }
+        }
+        if idxs.is_empty() {
+            idxs = self.bindings.get(key).cloned().unwrap_or_default();
+        }
         let mut bound = false;
         let mut fire_tap: Option<(f32, f32)> = None;
         let mut manual_cast = false;
